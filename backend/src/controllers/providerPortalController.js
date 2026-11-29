@@ -9,8 +9,13 @@ import {
   normalizeListingStatus,
   applyListingState,
 } from '../services/listingLifecycleService.js';
+import {
+  assertPhoneNotClaimedByOtherAccount,
+  mapProviderAccountSaveError,
+} from '../services/providerPhoneService.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
 import leadController from './leadController.js';
+import { formatProviderAccountDto } from './providerAuthController.js';
 
 function normalizeApplicationStatus(appDoc, linkedProvider) {
   if (linkedProvider) {
@@ -145,24 +150,8 @@ export const providerPortalController = {
         suspended: items.filter((i) => i.status === LISTING_STATES.SUSPENDED).length,
       };
 
-      const accountPhone = account.phone || '';
-      const accountEmail = account.email || '';
-
       return successResponse(res, {
-        account: {
-          id: String(account._id),
-          phone: accountPhone,
-          phoneMasked: accountPhone ? `******${accountPhone.slice(-4)}` : '',
-          phoneVerified: Boolean(account.phoneVerified),
-          name: account.name || '',
-          email: accountEmail,
-          emailVerified: Boolean(account.emailVerified),
-          emailVerifiedAt: account.emailVerifiedAt || null,
-          status: account.status || 'ACTIVE',
-          suspensionReason: account.status === 'SUSPENDED' ? account.suspensionReason || '' : '',
-          verifiedAt: account.verifiedAt,
-          lastLoginAt: account.lastLoginAt,
-        },
+        account: formatProviderAccountDto(account),
         stats,
         listings: items,
       });
@@ -300,6 +289,10 @@ export const providerPortalController = {
    */
   async updateOwnListing(req, res, next) {
     let uploadedImage = null;
+    let account = null;
+    let prevPhone;
+    let prevPhoneVerified = false;
+    let accountPhoneClaimed = false;
 
     try {
       const { id } = req.params;
@@ -307,7 +300,7 @@ export const providerPortalController = {
         return errorResponse(res, 'Listing not found', 404);
       }
 
-      const account = req.providerAccount;
+      account = req.providerAccount;
       const accountIdStr = String(account._id);
       const dto = req.validatedPartnerDto || req.body;
 
@@ -344,6 +337,25 @@ export const providerPortalController = {
         );
       }
 
+      if (account.phoneVerified && account.phone && dto.phone && dto.phone !== account.phone) {
+        return errorResponse(
+          res,
+          'Contact number must match your OTP-verified mobile number.',
+          400
+        );
+      }
+
+      const resolvedPhone = account.phoneVerified
+        ? account.phone
+        : dto.phone || account.phone || '';
+
+      if (resolvedPhone) {
+        await assertPhoneNotClaimedByOtherAccount({
+          phone: resolvedPhone,
+          excludeAccountId: account._id,
+        });
+      }
+
       // Validate category
       const categoryResolution = await resolveActiveCategory(dto.category);
       if (!categoryResolution.valid) {
@@ -354,9 +366,28 @@ export const providerPortalController = {
         uploadedImage = await storageService.uploadImage(req.file);
       }
 
-      const resolvedPhone = account.phoneVerified
-        ? account.phone
-        : dto.phone || account.phone || '';
+      // Claim phone on ProviderAccount before updating listing records when the account has no phone yet
+      prevPhone = account.phone;
+      prevPhoneVerified = account.phoneVerified;
+      if (!account.phone && resolvedPhone) {
+        account.phone = resolvedPhone;
+        account.phoneVerified = false;
+        accountPhoneClaimed = true;
+        try {
+          await account.save();
+        } catch (saveErr) {
+          if (uploadedImage?.publicId) {
+            await storageService.deleteImage(uploadedImage.publicId).catch(() => {});
+          }
+          account.phone = prevPhone;
+          account.phoneVerified = prevPhoneVerified;
+          const mapped = mapProviderAccountSaveError(saveErr, resolvedPhone);
+          if (mapped) {
+            return errorResponse(res, mapped.message, mapped.statusCode, null, mapped.code);
+          }
+          throw saveErr;
+        }
+      }
 
       // Update application record and re-enter SUBMITTED state for admin review
       if (application) {
@@ -456,6 +487,11 @@ export const providerPortalController = {
     } catch (err) {
       if (uploadedImage?.publicId) {
         await storageService.deleteImage(uploadedImage.publicId).catch(() => {});
+      }
+      if (accountPhoneClaimed && account) {
+        account.phone = prevPhone;
+        account.phoneVerified = prevPhoneVerified;
+        await account.save().catch(() => {});
       }
       next(err);
     }

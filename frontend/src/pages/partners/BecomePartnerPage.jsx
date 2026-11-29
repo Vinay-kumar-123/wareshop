@@ -150,6 +150,26 @@ function describeGoogleNonceFailure(errInfo) {
   };
 }
 
+function normalizeIndianPhoneInput(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  return digits.slice(0, 10);
+}
+
+function isGoogleAttemptFresh(attempt) {
+  return Boolean(
+    attempt?.nonce &&
+      attempt?.attemptToken &&
+      typeof attempt?.expiresAtMs === 'number' &&
+      Date.now() < attempt.expiresAtMs
+  );
+}
+
 function mapGoogleAuthError(err) {
   const status = err?.status ?? 0;
   const code = err?.data?.code || '';
@@ -191,6 +211,15 @@ function mapGoogleAuthError(err) {
       message:
         rawMsg ||
         'This mobile number is already associated with another provider account.',
+    };
+  }
+
+  if (code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP') {
+    return {
+      title: 'Email OTP Verification Required',
+      message:
+        rawMsg ||
+        'An account with this email already exists. Please sign in using Email OTP below to access your existing provider account.',
     };
   }
 
@@ -502,7 +531,7 @@ export default function BecomePartnerPage() {
       return;
     }
 
-    const cleanPhone = authPhone.replace(/\D/g, '');
+    const cleanPhone = normalizeIndianPhoneInput(authPhone);
     if (cleanPhone && !/^[6-9]\d{9}$/.test(cleanPhone)) {
       setAuthError('Business mobile number must be a valid 10-digit Indian mobile number (starting with 6–9).');
       return;
@@ -546,7 +575,7 @@ export default function BecomePartnerPage() {
     setAuthNotice('');
 
     const cleanEmail = authEmail.trim().toLowerCase();
-    const cleanPhone = authPhone.replace(/\D/g, '');
+    const cleanPhone = normalizeIndianPhoneInput(authPhone);
     if (cleanPhone && !/^[6-9]\d{9}$/.test(cleanPhone)) {
       setAuthError('Business mobile number must be a valid 10-digit Indian mobile number.');
       return;
@@ -587,12 +616,20 @@ export default function BecomePartnerPage() {
         name: authName.trim() || undefined,
       });
 
-      await loadDashboardData();
+      const loaded = await loadDashboardData();
+      if (!loaded) {
+        setAuthErrorTitle('Workspace Load Issue');
+        setAuthError('Your account verified, but your workspace session could not be loaded. Please try signing in again.');
+        return;
+      }
       const targetTab = searchParams.get('tab') || 'overview';
       setActiveTab(targetTab);
     } catch (err) {
       const msg = err?.message || 'OTP verification failed. Please check the code and try again.';
-      if (/expired/i.test(msg)) {
+      const code = err?.data?.code || '';
+      if (code === 'PHONE_CONFLICT' || err?.status === 409) {
+        setAuthErrorTitle('Mobile Number Already Registered');
+      } else if (/expired/i.test(msg)) {
         setAuthErrorTitle('Expired OTP');
         setOtpRemainingSeconds(0);
       } else if (/incorrect/i.test(msg)) {
@@ -632,9 +669,12 @@ export default function BecomePartnerPage() {
     try {
       const res = await leadService.getGoogleNonce();
       if (res?.success && res?.data?.nonce && res?.data?.attemptToken) {
+        const backendTtlSec = Number(res.data.expiresInSeconds) || 600;
+        const refreshAfterMs = Math.max(60_000, (backendTtlSec - 45) * 1000);
         const issued = {
           nonce: res.data.nonce,
           attemptToken: res.data.attemptToken,
+          expiresAtMs: Date.now() + refreshAfterMs,
         };
         googleAttemptRef.current = issued;
         googleNonceErrorRef.current = null;
@@ -663,7 +703,9 @@ export default function BecomePartnerPage() {
       }
 
       const issued =
-        (!forceNewNonce && googleAttemptRef.current) || (await fetchFreshGoogleNonce());
+        !forceNewNonce && isGoogleAttemptFresh(googleAttemptRef.current)
+          ? googleAttemptRef.current
+          : await fetchFreshGoogleNonce();
       if (!issued?.nonce || !window.google?.accounts?.id) {
         setGoogleScriptReady(false);
         return {
@@ -736,7 +778,7 @@ export default function BecomePartnerPage() {
         return;
       }
 
-      const cleanPhone = authPhone.replace(/\D/g, '');
+      const cleanPhone = normalizeIndianPhoneInput(authPhone);
       if (cleanPhone && !/^[6-9]\d{9}$/.test(cleanPhone)) {
         setAuthErrorTitle('Validation Error');
         setAuthError(
@@ -746,10 +788,10 @@ export default function BecomePartnerPage() {
       }
 
       const activeAttempt = googleAttemptRef.current;
-      if (!activeAttempt?.nonce || !activeAttempt?.attemptToken) {
+      if (!isGoogleAttemptFresh(activeAttempt)) {
         setAuthErrorTitle('Sign-In Session Expired');
         setAuthError(
-          'Your sign-in attempt has expired. Please start again using Continue with Google.'
+          'Your sign-in session expired while idle. We have refreshed it — please click Continue with Google again.'
         );
         await initializeAndRenderGoogleButton({ forceNewNonce: true });
         return;
@@ -837,6 +879,60 @@ export default function BecomePartnerPage() {
     };
   }, [checkingSession, account, initializeAndRenderGoogleButton]);
 
+  // Refresh stale Google Sign-In nonce automatically before backend TTL expiry or upon tab focus
+  useEffect(() => {
+    if (checkingSession || account || !IS_GOOGLE_CLIENT_CONFIGURED || !googleScriptReady) {
+      return undefined;
+    }
+
+    let refreshTimer = null;
+    let cancelled = false;
+
+    const scheduleNextRefresh = () => {
+      if (cancelled) return;
+      clearTimeout(refreshTimer);
+      const attempt = googleAttemptRef.current;
+      const delayMs = attempt?.expiresAtMs
+        ? Math.max(5_000, attempt.expiresAtMs - Date.now())
+        : 540_000;
+      refreshTimer = setTimeout(async () => {
+        if (cancelled || googleSubmittingRef.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          await initializeAndRenderGoogleButton({ forceNewNonce: true });
+          scheduleNextRefresh();
+        }
+      }, delayMs);
+    };
+
+    const handleResumeRefresh = async () => {
+      if (cancelled || googleSubmittingRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!isGoogleAttemptFresh(googleAttemptRef.current)) {
+        await initializeAndRenderGoogleButton({ forceNewNonce: true });
+        scheduleNextRefresh();
+      }
+    };
+
+    scheduleNextRefresh();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleResumeRefresh);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleResumeRefresh);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimeout(refreshTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleResumeRefresh);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleResumeRefresh);
+      }
+    };
+  }, [checkingSession, account, googleScriptReady, initializeAndRenderGoogleButton]);
+
   const handleFallbackGoogleClick = async () => {
     if (authLoading || googleSubmittingRef.current) return;
     setAuthError('');
@@ -863,7 +959,7 @@ export default function BecomePartnerPage() {
     }
 
     const initResult = await initializeAndRenderGoogleButton({
-      forceNewNonce: !googleAttemptRef.current,
+      forceNewNonce: !isGoogleAttemptFresh(googleAttemptRef.current),
     });
 
     if (!initResult.ok) {
@@ -1010,9 +1106,8 @@ export default function BecomePartnerPage() {
     if (!formData.contactPerson.trim() || formData.contactPerson.trim().length < 2) {
       errs.contactPerson = 'Contact person name is required.';
     }
-    const cleanListingPhone = (account?.phoneVerified ? account.phone : formData.phone || '').replace(
-      /\D/g,
-      ''
+    const cleanListingPhone = normalizeIndianPhoneInput(
+      account?.phoneVerified ? account.phone : formData.phone || ''
     );
     if (!/^[6-9]\d{9}$/.test(cleanListingPhone)) {
       errs.phone = 'A valid 10-digit Indian business mobile number is required.';
@@ -1025,9 +1120,10 @@ export default function BecomePartnerPage() {
     }
     if (
       formData.category === 'other' &&
-      (!formData.customCategoryName.trim() || formData.customCategoryName.trim().length < 2)
+      !/^[a-zA-Z0-9 &/-]{3,80}$/.test(formData.customCategoryName.trim())
     ) {
-      errs.customCategoryName = 'Please specify the requested custom category name.';
+      errs.customCategoryName =
+        'Custom category name must be 3–80 characters (letters, numbers, spaces, &, /, -).';
     }
     if (!formData.servicesOffered.trim()) {
       errs.servicesOffered = 'Please list at least one service or facility offered.';
@@ -1072,7 +1168,7 @@ export default function BecomePartnerPage() {
       const payload = new FormData();
       const listingPhone = account?.phoneVerified
         ? account.phone
-        : formData.phone.replace(/\D/g, '');
+        : normalizeIndianPhoneInput(formData.phone);
       payload.append('businessName', formData.businessName.trim());
       payload.append('contactPerson', formData.contactPerson.trim());
       payload.append('phone', listingPhone);
@@ -1130,7 +1226,7 @@ export default function BecomePartnerPage() {
     e.preventDefault();
     setProfileMessage('');
     setProfileError('');
-    const cleanPhone = (profileForm.phone || '').replace(/\D/g, '');
+    const cleanPhone = normalizeIndianPhoneInput(profileForm.phone);
     if (cleanPhone && !/^[6-9]\d{9}$/.test(cleanPhone)) {
       setProfileError('Please enter a valid 10-digit Indian mobile number.');
       return;
@@ -1140,8 +1236,8 @@ export default function BecomePartnerPage() {
       const payload = {
         name: profileForm.name.trim(),
       };
-      if (!account?.phoneVerified && cleanPhone) {
-        payload.phone = cleanPhone;
+      if (!account?.phoneVerified) {
+        payload.phone = cleanPhone || '';
       }
       const res = await leadService.updateProviderProfile(payload);
       if (res?.success) {
@@ -1458,11 +1554,11 @@ export default function BecomePartnerPage() {
                       <input
                         id="provider-auth-phone"
                         type="tel"
-                        maxLength={10}
+                        maxLength={16}
                         value={authPhone}
                         disabled={authLoading}
                         onChange={(e) => {
-                          setAuthPhone(e.target.value.replace(/\D/g, ''));
+                          setAuthPhone(normalizeIndianPhoneInput(e.target.value));
                         }}
                         placeholder="98XXXXXXXX"
                         className="w-full pl-12 pr-4 py-3 text-sm sm:text-base font-bold bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-[#F36B21] focus:ring-2 focus:ring-[#F36B21]/15 focus:bg-white transition-all"
@@ -1636,7 +1732,11 @@ export default function BecomePartnerPage() {
               <span>
                 {account.emailVerified
                   ? `Email Verified (${account.email})`
-                  : `Authenticated Provider (+91 ${account.phone})`}
+                  : account.phone
+                  ? `Authenticated Provider (+91 ${account.phone})`
+                  : account.email
+                  ? `Signed In (${account.email})`
+                  : 'Authenticated Provider'}
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
@@ -2536,10 +2636,10 @@ export default function BecomePartnerPage() {
                                     id="listing-phone"
                                     name="phone"
                                     type="tel"
-                                    maxLength={10}
+                                    maxLength={16}
                                     value={formData.phone}
                                     onChange={(e) => {
-                                      const digits = e.target.value.replace(/\D/g, '');
+                                      const digits = normalizeIndianPhoneInput(e.target.value);
                                       setFormData((prev) => ({ ...prev, phone: digits }));
                                       if (errors.phone) {
                                         setErrors((prev) => {
@@ -3074,12 +3174,12 @@ export default function BecomePartnerPage() {
                         <input
                           id="profile-phone"
                           type="tel"
-                          maxLength={10}
+                          maxLength={16}
                           value={profileForm.phone}
                           onChange={(e) =>
                             setProfileForm((p) => ({
                               ...p,
-                              phone: e.target.value.replace(/\D/g, ''),
+                              phone: normalizeIndianPhoneInput(e.target.value),
                             }))
                           }
                           placeholder="98XXXXXXXX"

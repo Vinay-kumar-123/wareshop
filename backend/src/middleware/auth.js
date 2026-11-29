@@ -35,7 +35,8 @@ export function isTrustedRequestOrigin(req) {
   const candidateOrigin = rawOrigin || refererOrigin;
 
   if (!candidateOrigin) {
-    // In production, cookie-authenticated state-changing requests must present Origin or Referer
+    // Non-browser/same-origin callers may omit Origin and Referer; when neither is present,
+    // isSafeCookieMutation still enforces custom AJAX/JSON headers (and production checks).
     return true;
   }
 
@@ -145,19 +146,24 @@ export async function requireAdmin(req, res, next) {
  * SUPER_ADMIN is always permitted. Otherwise checks if req.admin.role is in allowedRoles.
  */
 export function requireRole(...allowedRoles) {
-  const roles = allowedRoles.flat();
+  const roles = allowedRoles.flat().filter(Boolean);
   return (req, res, next) => {
     if (!req.admin) {
       return errorResponse(res, 'Authentication required.', 401);
     }
 
-    if (req.admin.role === 'SUPER_ADMIN' || roles.includes(req.admin.role)) {
+    const adminRole = typeof req.admin.role === 'string' ? req.admin.role : '';
+    if (!adminRole) {
+      return errorResponse(res, 'Forbidden: Administrator role is missing or invalid.', 403);
+    }
+
+    if (adminRole === 'SUPER_ADMIN' || roles.includes(adminRole)) {
       return next();
     }
 
     return errorResponse(
       res,
-      `Forbidden: Insufficient privileges for action. Requires role: ${roles.join(' or ')}`,
+      `Forbidden: Insufficient privileges for action. Requires role: ${roles.join(' or ') || 'SUPER_ADMIN'}`,
       403
     );
   };

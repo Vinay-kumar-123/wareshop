@@ -22,8 +22,16 @@ const startServer = async () => {
       if (!indexReport.ok) {
         logger.error(
           'ProviderAccount MongoDB index mismatch detected. Run "npm run reconcile:provider-indexes -- --apply" after reviewing the dry-run report.',
-          { issues: indexReport.issues.map((i) => ({ index: i.index, reason: i.reason })) }
+          {
+            collectionMissing: Boolean(indexReport.collectionMissing),
+            issues: indexReport.issues.map((i) => ({ index: i.index, reason: i.reason })),
+          }
         );
+      }
+      if (indexReport.unexpectedIndexes?.length > 0) {
+        logger.warn('Unexpected custom indexes present on provideraccounts collection', {
+          indexes: indexReport.unexpectedIndexes.map((idx) => idx.name),
+        });
       }
     } catch (idxErr) {
       logger.warn(`ProviderAccount index inspection skipped: ${idxErr.message}`);

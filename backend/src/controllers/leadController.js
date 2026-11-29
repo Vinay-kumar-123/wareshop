@@ -1,6 +1,10 @@
 import leadService from '../services/leadService.js';
 import storageService from '../services/storageService.js';
 import { resolveActiveCategory } from '../services/listingLifecycleService.js';
+import {
+  assertPhoneNotClaimedByOtherAccount,
+  mapProviderAccountSaveError,
+} from '../services/providerPhoneService.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
 import logger from '../utils/logger.js';
 import Lead from '../models/Lead.js';
@@ -48,7 +52,15 @@ export const leadController = {
 
       const resolvedPhone = account.phoneVerified
         ? account.phone
-        : dto.phone || account.phone;
+        : dto.phone || account.phone || '';
+
+      // Block cross-account phone conflicts before performing external image upload or creating a Lead
+      if (resolvedPhone) {
+        await assertPhoneNotClaimedByOtherAccount({
+          phone: resolvedPhone,
+          excludeAccountId: account._id,
+        });
+      }
 
       // Check open pending applications cap per account
       const pendingCount = await Lead.countDocuments({
@@ -85,6 +97,47 @@ export const leadController = {
         }
       }
 
+      // Claim initial account profile fields (never sets phoneVerified!) BEFORE creating Lead
+      // so duplicate-key conflicts or persistence failures abort before creating an orphan listing.
+      const prevName = account.name;
+      const prevEmail = account.email;
+      const prevPhone = account.phone;
+      const prevPhoneVerified = account.phoneVerified;
+      let accountProfileModified = false;
+
+      if (!account.name && dto.contactPerson) {
+        account.name = dto.contactPerson;
+        accountProfileModified = true;
+      }
+      if (!account.email && dto.email) {
+        account.email = dto.email;
+        accountProfileModified = true;
+      }
+      if (!account.phone && resolvedPhone) {
+        account.phone = resolvedPhone;
+        account.phoneVerified = false;
+        accountProfileModified = true;
+      }
+
+      if (accountProfileModified) {
+        try {
+          await account.save();
+        } catch (saveErr) {
+          if (uploadedImage?.publicId) {
+            await storageService.deleteImage(uploadedImage.publicId).catch(() => {});
+          }
+          account.name = prevName;
+          account.email = prevEmail;
+          account.phone = prevPhone;
+          account.phoneVerified = prevPhoneVerified;
+          const mapped = mapProviderAccountSaveError(saveErr, resolvedPhone);
+          if (mapped) {
+            return errorResponse(res, mapped.message, mapped.statusCode, null, mapped.code);
+          }
+          throw saveErr;
+        }
+      }
+
       const leadPayload = {
         ...dto,
         phone: resolvedPhone,
@@ -97,28 +150,42 @@ export const leadController = {
         shopImage: uploadedImage || {},
       };
 
-      const lead = await leadService.createPartnerLead(leadPayload);
+      let lead;
+      try {
+        lead = await leadService.createPartnerLead(leadPayload);
+      } catch (createErr) {
+        if (accountProfileModified) {
+          account.name = prevName;
+          account.email = prevEmail;
+          account.phone = prevPhone;
+          account.phoneVerified = prevPhoneVerified;
+          await account.save().catch(() => {});
+        }
+        throw createErr;
+      }
 
-      // Update provider account profile name/email/phone if not yet populated (never sets phoneVerified!)
-      let accountModified = false;
-      if (!account.name && dto.contactPerson) {
-        account.name = dto.contactPerson;
-        accountModified = true;
-      }
-      if (!account.email && dto.email) {
-        account.email = dto.email;
-        accountModified = true;
-      }
-      if (!account.phone && resolvedPhone) {
-        account.phone = resolvedPhone;
-        accountModified = true;
-      }
       if (!account.applicationId) {
         account.applicationId = lead._id;
-        accountModified = true;
-      }
-      if (accountModified) {
-        await account.save().catch(() => {});
+        try {
+          await account.save();
+        } catch (linkErr) {
+          if (typeof Lead.deleteOne === 'function') {
+            await Lead.deleteOne({ _id: lead._id }).catch(() => {});
+          }
+          if (accountProfileModified) {
+            account.name = prevName;
+            account.email = prevEmail;
+            account.phone = prevPhone;
+            account.phoneVerified = prevPhoneVerified;
+          }
+          account.applicationId = null;
+          await account.save().catch(() => {});
+          const mapped = mapProviderAccountSaveError(linkErr, account.phone || '');
+          if (mapped) {
+            return errorResponse(res, mapped.message, mapped.statusCode, null, mapped.code);
+          }
+          throw linkErr;
+        }
       }
 
       // Record CustomCategoryRequest when 'Other' is selected

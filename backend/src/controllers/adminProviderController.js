@@ -1209,7 +1209,9 @@ export const adminProviderController = {
         return errorResponse(res, 'Provider not found', 404);
       }
 
-      applyListingState(provider, LISTING_STATES.APPROVED, { force: true });
+      // Enforce valid state transitions (SUSPENDED -> APPROVED Draft, or idempotent APPROVED);
+      // sibling listings remain SUSPENDED until individually reviewed and reactivated.
+      applyListingState(provider, LISTING_STATES.APPROVED);
       await provider.save();
 
       if (provider.sourceApplicationId) {

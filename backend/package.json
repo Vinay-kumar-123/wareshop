@@ -15,7 +15,9 @@
     "reconcile:provider-indexes": "node src/scripts/reconcileProviderAccountIndexes.js",
     "test:phase1": "node test-phase1-security.js",
     "test:mvp": "node test-mvp-complete.js",
-    "test": "node test-phase1-security.js && node test-mvp-complete.js"
+    "test:indexes": "node test-provider-indexes.js",
+    "test:google-db": "node test-google-auth-mongodb.js",
+    "test": "node test-phase1-security.js && node test-mvp-complete.js && node test-provider-indexes.js"
   },
   "dependencies": {
     "cookie-parser": "^1.4.7",

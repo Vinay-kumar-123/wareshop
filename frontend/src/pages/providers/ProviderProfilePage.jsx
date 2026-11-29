@@ -173,7 +173,9 @@ export default function ProviderProfilePage() {
 
   const galleryImages = [
     ...(provider.shopImage?.url ? [provider.shopImage.url] : []),
-    ...(Array.isArray(provider.gallery) ? provider.gallery.map((g) => g?.url).filter(Boolean) : []),
+    ...(Array.isArray(provider.gallery)
+      ? provider.gallery.map((g) => (typeof g === 'string' ? g : g?.url)).filter(Boolean)
+      : []),
   ];
 
   const hasValidMainImage = Boolean(activeImage && !imageError);
