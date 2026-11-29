@@ -58,6 +58,9 @@ export const connectDB = async () => {
     const options = {
       serverSelectionTimeoutMS: 5000,
       bufferCommands: false,
+      // In production, require explicit controlled index migration (reconcile:provider-indexes)
+      // rather than blocking/mutating indexes automatically during app startup.
+      autoIndex: !env.isProduction,
     };
     if (env.mongodbDbName) {
       options.dbName = env.mongodbDbName;

@@ -1,203 +1,147 @@
-# KONNEVIA — Multi-Service Marketplace Platform
+# WARERENT (WARESHOP) — Commercial Property & Business Discovery Marketplace
 
-KONNEVIA is a pan-India service marketplace connecting consumers and businesses with verified professionals across Home & Living, Events & Hospitality, Business & Legal, Digital Services, and Education & Coaching.
+WARERENT is a full-stack commercial space & warehousing discovery marketplace connecting businesses with verified space owners across core verticals (**Shop**, **Office**, **Warehouse**, **Godown**, plus admin-approved categories).
 
 ---
 
-## Production repository guide
+## Architecture Overview
 
-**Discover. Connect. Get Things Done.** KONNEVIA helps customers discover service providers, request quotes, and connect with businesses through one marketplace.
+The repository separates an independent **React 19 + Vite + Tailwind CSS** frontend (`frontend/`) from a **Node.js + Express + MongoDB/Mongoose** API backend (`backend/`).
 
-### Implemented features
+### Core Functional Flows
 
-- Public marketplace pages for categories, services, providers, enquiries, partner applications, blogs, contact, and legal information.
-- Provider discovery, profiles, quote/enquiry capture, partner onboarding, and provider shop-image upload support.
-- Authenticated admin routes for enquiries, applications, providers, categories, blogs, activity logs, and settings.
-- Express API, MongoDB/Mongoose models, `/health`, a dynamic sitemap, and crawler-specific blog rendering.
+- **Public Marketplace (`frontend/` + `/api/v1/providers`, `/api/v1/categories`)**:
+  - Verified & published directory listings only (zero static demo listing fallback).
+  - Filterable by category, city/location, and search query.
+  - Protected owner contact reveal (`GET /api/v1/providers/:slug/contact`) with rate limiting and phone-display consent checks.
+- **Provider Portal & Dual Authentication (`/api/v1/provider-auth`, `/api/v1/provider-portal`, `/api/v1/leads/partner`)**:
+  - **Google Identity Services Sign-In** (`POST /api/v1/provider-auth/google/nonce` + `POST /api/v1/provider-auth/google`) using server-issued single-use nonces, offline/Google RS256 ID token verification, and `emailAuthoritative` linking protection.
+  - **Resend Email OTP Authentication** (`/otp/send`, `/otp/verify`, `/register`) with HMAC-SHA256 challenges, cooldown/attempt/budget enforcement, and non-consuming validation pre-checks so `409 PHONE_CONFLICT` retries preserve valid verification tokens.
+  - Note on authentication & session state: Email OTP / Google Sign-In verifies **email** (never sets `phoneVerified: true`). Provider portal mobile numbers remain optional unverified account contact metadata (`ProviderAccount.phone`) enforced as unique per owning account across listing and profile routes.
+  - Provider dashboard supports creating, editing (re-entering `SUBMITTED` admin review), and tracking listing lifecycle state.
+- **Administrator Panel (`/api/v1/admin`, `/api/v1/categories/admin`)**:
+  - Bearer-only admin authentication (`Admin` SHA-256 session tokens, atomic login failure lockout) and role-based access control (`SUPER_ADMIN`, `ADMIN`, `OPERATIONS_MANAGER`, `CONTENT_MANAGER`, `SUPPORT_AGENT`).
+  - Application review (`APPROVE` / `REJECT` with reason), listing publication (`PUBLISH` / `UNPUBLISH` / `SUSPEND` / `REACTIVATE`), custom category review, category management, and immutable `ActivityLog` audit records.
 
-Marketplace categories currently cover Home & Construction, Events & Lifestyle, Business & Property, Digital & Professional Services, and Education & Career. Planned work is deliberately not represented as available functionality.
+---
 
-### Environment and security
-
-Copy each application’s `.env.example` file to `.env` and set environment values locally or in the deployment host. See [docs/ENVIRONMENT_VARIABLES.md](docs/ENVIRONMENT_VARIABLES.md). Never commit `.env` files, credentials, customer data, or user uploads; `VITE_` variables are public browser-bundle values and must not contain secrets.
-
-For the initial admin bootstrap, set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and a unique `JWT_SECRET` in the backend environment. Use Cloudinary configuration for persistent provider shop images in production; Render local disk is not durable.
-
-### Testing and production
-
-Run backend regression tests from `backend` with `npm test` or `npm run test:all`; build the frontend with `cd frontend && npm run build`. Render configuration uses root `backend`, `npm install`, `npm start`, and health check `/health`. Vercel configuration uses root `frontend`, `npm run build`, output `dist`, and `VITE_API_BASE_URL` ending in `/api/v1`.
-
-Keep `frontend/vercel.json` intact: it supplies sitemap, crawler-rendering, and SPA fallback rewrites. See the [deployment guide](docs/deployment.md) and [repository preparation report](docs/GITHUB_REPOSITORY_PREPARATION_REPORT.md).
-
-## Architecture & Project Structure
-
-The project enforces a **clean, decoupled separation** between Frontend and Backend. They are completely independent applications with isolated dependency trees, separate `package.json` files, and independent deployment lifecycles.
+## Project Structure
 
 ```text
-konnevia/
-│
-├── frontend/                     # React 19 + Vite frontend application
-│   ├── public/                   # Static assets, logos, favicon, robots.txt
+wareshop/
+├── frontend/                     # React 19 + Vite 6 + Tailwind CSS v3 SPA
+│   ├── public/                   # Favicon, WARERENT logos, robots.txt, static assets
 │   ├── src/
-│   │   ├── assets/               # Local images and graphic assets
-│   │   ├── components/           # Reusable UI components (buttons, cards, forms)
-│   │   ├── layouts/              # Shell layouts (Navbar, Footer, MainLayout)
-│   │   ├── pages/                # Route-level pages and views
-│   │   ├── routes/               # Declarative client routes (AppRoutes.jsx)
-│   │   ├── hooks/                # Reusable React hooks (usePageMeta)
-│   │   ├── services/             # API client & endpoint abstractions
-│   │   ├── utils/                # Helper utilities & validation
-│   │   ├── data/                 # Seed data catalogues
-│   │   └── styles/               # Tailwind CSS & global styles
-│   ├── package.json              # Frontend dependencies
-│   ├── vite.config.js            # Vite build configuration
-│   ├── tailwind.config.js        # Tailwind CSS configuration
-│   ├── postcss.config.js         # PostCSS configuration
-│   └── .env.example              # Frontend environment variables template
+│   │   ├── assets/               # Local category visual assets
+│   │   ├── components/           # Shared UI components, marketplace cards, headers
+│   │   ├── context/              # React AuthContext (in-memory admin token)
+│   │   ├── data/                 # Category fallback definitions (categories.js)
+│   │   ├── hooks/                # Custom hooks (usePageMeta)
+│   │   ├── layouts/              # Public & Admin layouts
+│   │   ├── pages/                # Marketplace, Provider Portal, and Admin pages
+│   │   ├── routes/               # AppRoutes.jsx
+│   │   └── services/             # api.js, leadService.js, providerService.js
+│   ├── package.json
+│   ├── vite.config.js
+│   ├── vercel.json               # Vercel CSP / COOP headers & SPA rewrites
+│   └── .env.example
 │
-├── backend/                      # Node.js + Express backend application
+├── backend/                      # Express 4 + Mongoose 8 REST API (ESM)
 │   ├── src/
-│   │   ├── config/               # Environment & database (MongoDB) config
-│   │   ├── controllers/          # Request handlers (Leads, Blogs, Health)
-│   │   ├── routes/               # API routes (/api/v1/leads, /api/v1/blogs)
-│   │   ├── models/               # Mongoose schemas (Lead, Blog)
-│   │   ├── middleware/           # CORS, validation, error handling
-│   │   ├── services/             # Business logic & Google Sheets integration
-│   │   ├── utils/                # Logger & standard API responses
-│   │   └── app.js                # Express app initialization & middleware
-│   ├── server.js                 # Server entry point & graceful shutdown
-│   ├── package.json              # Backend dependencies
-│   └── .env.example              # Backend environment variables template
+│   │   ├── config/               # env.js (fail-closed validation), db.js
+│   │   ├── controllers/          # Auth, Provider Portal, Marketplace, Admin, Categories, Health, Sitemap
+│   │   ├── middleware/           # auth.js (RBAC + CSRF), security.js, validate.js, upload.js, errorHandler.js
+│   │   ├── models/               # ProviderAccount, OtpChallenge, GoogleAuthNonce, Lead, Provider, Category, CustomCategoryRequest, Admin, ActivityLog
+│   │   ├── routes/               # /api/v1/{providers,categories,leads,provider-auth,provider-portal,admin}
+│   │   ├── scripts/              # bootstrapAdmin.js, resetAdminPassword.js, reconcileProviderAccountIndexes.js, seed*
+│   │   ├── services/             # googleAuthService, resendEmailService, authService, leadService, listingLifecycleService, providerPhoneService, storageService
+│   │   ├── utils/                # validation.js, imageSecurity.js, apiResponse.js, logger.js, referenceId.js
+│   │   └── app.js
+│   ├── server.js
+│   ├── package.json
+│   ├── .env.example
+│   └── .env.test.example
 │
-├── docs/                         # Technical architecture and deployment guides
-├── .gitignore                    # Root repository ignore rules
-└── README.md                     # Root onboarding & operations manual
+└── docs/                         # Technical specifications, audits, and runbooks
 ```
-
----
-
-## Prerequisites
-
-- **Node.js**: v18.0.0 or higher (v20+ recommended)
-- **npm**: v9.0.0 or higher
-- **MongoDB**: Local MongoDB instance or MongoDB Atlas connection string (optional in dev, fallback mode active)
 
 ---
 
 ## Getting Started
 
-### 1. Frontend Setup & Local Development
+### Prerequisites
 
-The frontend runs independently on Vite dev server (default port `3000`).
+- **Node.js**: v18+ (tested on Node v22.14.0)
+- **npm**: v9+
+- **MongoDB**: Atlas cluster or local MongoDB instance (required for runtime persistence; mocked test suites run offline)
+
+### 1. Backend Setup
 
 ```bash
-# Navigate to frontend directory
-cd frontend
-
-# Install dependencies
+cd backend
 npm install
-
-# Setup environment variables
 cp .env.example .env
+# Edit backend/.env with MongoDB, Resend, Cloudinary, Admin, and optional Google Client ID settings
+npm run bootstrap:admin   # Explicitly provision initial SUPER_ADMIN account
+npm run dev               # Starts API on http://localhost:8001 (or configured PORT)
+```
 
-# Run frontend development server
+- Health/Readiness endpoints: `GET /health`, `GET /health/live`, `GET /health/ready`
+- API base path: `http://localhost:8001/api/v1`
+
+### 2. Frontend Setup
+
+```bash
+cd frontend
+npm install
+cp .env.example .env
+# Configure VITE_API_BASE_URL and optional VITE_GOOGLE_CLIENT_ID
 npm run dev
 ```
 
-The frontend application will be accessible at: `http://localhost:3000`
+Frontend production build:
 
-#### Frontend Build (Production)
 ```bash
 cd frontend
 npm run build
 ```
-Build output is generated into `frontend/dist/`.
 
 ---
 
-### 2. Backend Setup & Local Development
+## Testing & Database Operations
 
-The backend runs independently on Express (default port `5000`).
+Run backend isolated offline suites from `backend/`:
 
 ```bash
-# Navigate to backend directory
 cd backend
-
-# Install dependencies
-npm install
-
-# Setup environment variables
-cp .env.example .env
-
-# Run backend development server
-npm run dev
+npm run test:phase1    # Environment, DB readiness, CSRF, mass-assignment, RBAC, atomic lockout tests
+npm run test:mvp       # Full API/auth/lifecycle/phone-conflict integration tests with in-memory Mongoose stubs
+npm run test:indexes   # ProviderAccount index inspection & targeted reconciliation unit tests
+npm test               # Runs test:phase1 && test:mvp && test:indexes
 ```
 
-The backend server will be accessible at: `http://localhost:5000`
-- **Health Check**: `http://localhost:5000/health`
-- **API v1 Base**: `http://localhost:5000/api/v1`
+Real MongoDB Google Auth integration test (requires dedicated `TEST_MONGODB_URI` in `backend/.env.test` or environment, isolated via ephemeral `ws_gtest_*` DB names):
+
+```bash
+cd backend
+npm run test:google-db
+```
+
+MongoDB index inspection & safe targeted reconciliation (`ProviderAccount`):
+
+```bash
+cd backend
+npm run reconcile:provider-indexes                       # Read-only dry-run (zero DB writes)
+npm run reconcile:provider-indexes -- --apply            # Non-production targeted reconciliation (requires 0 duplicates)
+npm run reconcile:provider-indexes -- --apply --allow-production  # Production maintenance window (after verified backup)
+```
 
 ---
 
-## Environment Variables Configuration
+## Deployment & Security Operational Notes
 
-### Frontend (`frontend/.env`)
-
-| Variable | Description | Default / Example |
-| :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | Base URL pointing to the Express backend | `http://localhost:5000/api/v1` |
-
-### Backend (`backend/.env`)
-
-| Variable | Description | Default / Example |
-| :--- | :--- | :--- |
-| `PORT` | Port number for Express server | `5000` |
-| `NODE_ENV` | Application environment | `development` \| `production` |
-| `MONGODB_URI` | MongoDB connection URI | `mongodb://localhost:27017/konnevia` |
-| `CORS_ORIGIN` | Allowed client origin(s), comma-separated | `http://localhost:3000` |
-| `GOOGLE_SHEETS_ENABLED` | Toggle Google Sheets sync | `false` \| `true` |
-| `GOOGLE_SHEETS_SPREADSHEET_ID` | Google Spreadsheet ID for lead capture | `your_spreadsheet_id` |
-| `GOOGLE_SERVICE_ACCOUNT_EMAIL` | Service Account email address | `service-account@project.iam.gserviceaccount.com` |
-| `GOOGLE_PRIVATE_KEY` | Service Account private key | `-----BEGIN PRIVATE KEY-----\n...` |
-
-> **Security Rule**: Never commit `.env` files to git. Never expose backend secrets (MongoDB URI, Google private key) to frontend code or bundles.
-
----
-
-## Deployment Guide
-
-### Frontend Deployment (Vercel / Netlify)
-
-The frontend is an SPA and can be deployed directly to Vercel or Netlify.
-
-- **Root Directory**: `frontend`
-- **Build Command**: `npm run build`
-- **Output Directory**: `dist`
-- **Install Command**: `npm install`
-- **Environment Variable**: `VITE_API_BASE_URL=https://your-backend-api.onrender.com/api/v1`
-
-See [docs/deployment.md](docs/deployment.md) for full instructions.
-
-### Backend Deployment (Render)
-
-The backend is a Node.js web service and can be deployed to Render.
-
-- **Root Directory**: `backend`
-- **Build Command**: `npm install`
-- **Start Command**: `node server.js`
-- **Health Check Path**: `/health`
-- **Environment Variables**: Configure `MONGODB_URI`, `CORS_ORIGIN`, `NODE_ENV=production`, etc., in the Render dashboard.
-
-See [docs/deployment.md](docs/deployment.md) for full instructions.
-
----
-
-## Independent Verification Checklist
-
-- [x] `cd frontend && npm install && npm run dev` runs independently without backend dependencies.
-- [x] `cd backend && npm install && npm run dev` runs independently without frontend dependencies.
-- [x] `cd frontend && npm run build` completes successfully.
-- [x] Backend starts cleanly on configured `PORT` and provides `/health` check.
-- [x] Zero backend files inside `frontend/`.
-- [x] Zero frontend files inside `backend/`.
-- [x] All Phase 1 marketplace components, pages, routing, SEO, and services intact.
+- **Environment Configuration**: See [docs/ENVIRONMENT_VARIABLES.md](docs/ENVIRONMENT_VARIABLES.md). Never commit `.env`, `.env.test`, or secrets.
+- **Database Index Management**: Production runs with `autoIndex: false` ([backend/src/config/db.js](backend/src/config/db.js)); reconcile indexes explicitly using `npm run reconcile:provider-indexes`. See [docs/DATABASE_MIGRATION_AND_BACKUP_PLAN.md](docs/DATABASE_MIGRATION_AND_BACKUP_PLAN.md).
+- **Rate Limiting Topology**: `express-rate-limit` counters live in single-instance process memory, whereas OTP challenges and Google Sign-In nonces are stored in MongoDB. Horizontal scaling requires an external rate-limit store (e.g., Redis).
+- **Cross-Site Cookie & Session Behavior**: Provider sessions issue both an `HttpOnly` cookie (`wareshop_provider_session`, `SameSite=None; Secure` in production) and an in-memory Bearer token (`frontend/src/services/api.js`, never stored in `localStorage`). On cross-origin frontend/backend domains where third-party cookies are blocked by a browser, reload persistence requires same-site API routing/custom domains or re-authentication.
+- **Static Host Headers**: If deploying the frontend on Render Static Sites instead of Vercel, configure `Content-Security-Policy` and `Cross-Origin-Opener-Policy: same-origin-allow-popups` in Render Dashboard Headers (`frontend/vercel.json` applies only to Vercel).

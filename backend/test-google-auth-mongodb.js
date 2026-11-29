@@ -1,20 +1,121 @@
-import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
 import http from 'http';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import app from './src/app.js';
-import ProviderAccount, { inspectProviderAccountIndexes } from './src/models/ProviderAccount.js';
-import GoogleAuthNonce from './src/models/GoogleAuthNonce.js';
-import googleAuthService from './src/services/googleAuthService.js';
+import { OAuth2Client } from 'google-auth-library';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load ONLY .env.test (if present) and NEVER fall back to backend/.env
+process.env.NODE_ENV = 'test';
+const testEnvPath = path.resolve(__dirname, '.env.test');
+if (fs.existsSync(testEnvPath)) {
+  dotenv.config({ path: testEnvPath });
+}
+
+function sha256(val) {
+  return crypto.createHash('sha256').update(String(val || '').trim()).digest('hex');
+}
+
+function getBackendDotEnvMongoUriHash() {
+  const appEnvPath = path.resolve(__dirname, '.env');
+  if (!fs.existsSync(appEnvPath)) return null;
+  try {
+    const parsed = dotenv.parse(fs.readFileSync(appEnvPath, 'utf8'));
+    return parsed.MONGODB_URI ? sha256(parsed.MONGODB_URI) : null;
+  } catch {
+    return null;
+  }
+}
+
+function validateIsolatedTestMongoConfig() {
+  const testUri = String(process.env.TEST_MONGODB_URI || '').trim();
+  if (!testUri) {
+    return {
+      ok: false,
+      reason:
+        'TEST_MONGODB_URI is not configured. Set TEST_MONGODB_URI in backend/.env.test (or explicit test environment) pointing to a dedicated disposable MongoDB instance. Fallback to backend/.env MONGODB_URI is disabled.',
+    };
+  }
+
+  if (!/^mongodb(?:\+srv)?:\/\//i.test(testUri)) {
+    return { ok: false, reason: 'TEST_MONGODB_URI must use mongodb:// or mongodb+srv:// scheme.' };
+  }
+
+  const appUriHash = getBackendDotEnvMongoUriHash();
+  if (appUriHash && sha256(testUri) === appUriHash) {
+    return {
+      ok: false,
+      reason:
+        'Refusing to run destructive MongoDB integration tests: TEST_MONGODB_URI matches backend/.env MONGODB_URI.',
+    };
+  }
+
+  const uriDbMatch = testUri.match(/^mongodb(?:\+srv)?:\/\/[^/]+\/([^?]+)/i);
+  const uriDbName = uriDbMatch ? decodeURIComponent(uriDbMatch[1]).trim().toLowerCase() : '';
+  if (uriDbName && (/prod/i.test(uriDbName) || uriDbName === 'wareshop_dev' || uriDbName === 'wareshop')) {
+    return {
+      ok: false,
+      reason: `Refusing to run destructive tests: TEST_MONGODB_URI references protected database "${uriDbName}".`,
+    };
+  }
+
+  const isLocalhostUri = /^mongodb:\/\/(?:[^/@]+@)?(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(
+    testUri
+  );
+  if (!isLocalhostUri && process.env.WARESHOP_TEST_MONGO_APPROVED !== 'true') {
+    return {
+      ok: false,
+      reason:
+        'Refusing to connect to non-localhost TEST_MONGODB_URI without explicit WARESHOP_TEST_MONGO_APPROVED=true confirmation.',
+    };
+  }
+
+  return { ok: true, testUri };
+}
+
+const isolationCheck = validateIsolatedTestMongoConfig();
+if (!isolationCheck.ok) {
+  console.error(`\nBLOCKED: ${isolationCheck.reason}\n`);
+  process.exit(2);
+}
+
+// Prevent env.js from loading backend/.env when importing app.js
+const ISOLATED_DB_NAME = `ws_gtest_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+if (!/^ws_gtest_[a-z0-9_]+$/i.test(ISOLATED_DB_NAME)) {
+  console.error('BLOCKED: Invalid disposable test database name.');
+  process.exit(2);
+}
+
+process.env.MONGODB_URI = isolationCheck.testUri;
+process.env.MONGODB_DB_NAME = ISOLATED_DB_NAME;
+process.env.OTP_HMAC_SECRET = process.env.OTP_HMAC_SECRET || 'test-only-mongo-google-hmac-secret-32chars';
+process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || 're_test_mongo_mocked_key';
+process.env.RESEND_FROM_EMAIL = process.env.RESEND_FROM_EMAIL || 'WARERENT Test <no-reply@test.wareshop.invalid>';
+process.env.ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'test-admin@example.invalid';
+process.env.ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Test#AdminOnly2026!';
+process.env.CORS_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:5173';
+process.env.STORAGE_PROVIDER = 'local';
+
+const { default: app } = await import('./src/app.js');
+const { default: ProviderAccount, inspectProviderAccountIndexes } = await import(
+  './src/models/ProviderAccount.js'
+);
+const { default: GoogleAuthNonce } = await import('./src/models/GoogleAuthNonce.js');
+const { default: googleAuthService } = await import('./src/services/googleAuthService.js');
 
 const TEST_GOOGLE_CLIENT_ID = '999888777666-testclient123.apps.googleusercontent.com';
 const SAMPLE_JWT = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig';
-const ISOLATED_DB_NAME = `ws_gtest_${Date.now().toString(36)}`;
 
 let server;
 let baseUrl;
 let passed = 0;
 let failed = 0;
+let createdTempDbName = null;
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -62,24 +163,37 @@ async function issueNonce(suite) {
 }
 
 async function run() {
-  if (!process.env.MONGODB_URI) {
-    console.error('MONGODB_URI is required to run isolated MongoDB integration tests.');
-    process.exit(1);
-  }
-
   const savedClientId = process.env.GOOGLE_CLIENT_ID;
   const savedVerifyDelegate = googleAuthService._verifyWithOAuthClient;
+  const realFetch = globalThis.fetch;
+  const originalGetCerts = OAuth2Client.prototype.getFederatedSignonCertsAsync;
+
   process.env.GOOGLE_CLIENT_ID = TEST_GOOGLE_CLIENT_ID;
 
-  await mongoose.connect(process.env.MONGODB_URI, {
+  await mongoose.connect(isolationCheck.testUri, {
     dbName: ISOLATED_DB_NAME,
     serverSelectionTimeoutMS: 5000,
   });
+  createdTempDbName = mongoose.connection.name;
+  if (createdTempDbName !== ISOLATED_DB_NAME || !/^ws_gtest_[a-z0-9_]+$/i.test(createdTempDbName)) {
+    await mongoose.disconnect();
+    throw new Error(`Connected to unexpected database "${createdTempDbName}". Aborting without executing tests.`);
+  }
 
   server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // Fail-closed external HTTP firewall: allow only local ephemeral server
+  globalThis.fetch = async (input, init) => {
+    const urlStr = String(input);
+    if (urlStr.startsWith(`${baseUrl}/`) || urlStr === baseUrl) {
+      return realFetch(input, init);
+    }
+    throw new Error(`Blocked unexpected external HTTP call in MongoDB test suite: ${urlStr}`);
+  };
+  OAuth2Client.prototype.getFederatedSignonCertsAsync = async () => ({ certs: {}, format: 'PEM' });
 
   console.log(`\nRunning isolated MongoDB Google Auth integration tests on DB: ${ISOLATED_DB_NAME}\n`);
 
@@ -280,6 +394,60 @@ async function run() {
         conflictRes.status === 409 && conflictRes.body?.code === 'GOOGLE_EMAIL_LINKED_TO_OTHER',
         `Expected 409 GOOGLE_EMAIL_LINKED_TO_OTHER, got ${conflictRes.status} ${JSON.stringify(conflictRes.body)}`
       );
+
+      // Non-authoritative external-domain email must NOT auto-link to Email-OTP account
+      const extOtp = await ProviderAccount.create({
+        email: 'owner@externaldomain.example',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
+        authProvider: 'EMAIL_OTP',
+        status: 'ACTIVE',
+      });
+      const n3 = await issueNonce('link-nonauth-deny');
+      googleAuthService._verifyWithOAuthClient = async () => ({
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: 'sub-external-nonauth',
+        email: 'owner@externaldomain.example',
+        email_verified: true,
+        name: 'External NonAuth',
+        nonce: n3.nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const denyRes = await httpRequest('/api/v1/provider-auth/google', {
+        method: 'POST',
+        headers: { 'x-wareshop-test-suite': 'link-nonauth-deny' },
+        body: { idToken: SAMPLE_JWT, nonce: n3.nonce, attemptToken: n3.attemptToken },
+      });
+      assert(
+        denyRes.status === 409 && denyRes.body?.code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP' && !denyRes.body?.data?.token,
+        `Expected 409 GOOGLE_EMAIL_LINK_REQUIRES_OTP, got ${denyRes.status} ${JSON.stringify(denyRes.body)}`
+      );
+      const extFresh = await ProviderAccount.findById(extOtp._id).lean();
+      assert(!extFresh.googleId && extFresh.authProvider === 'EMAIL_OTP', 'Non-authoritative link attempt must not modify Email-OTP account');
+
+      // Matching Workspace hd links authoritatively
+      const n4 = await issueNonce('link-hd-allow');
+      googleAuthService._verifyWithOAuthClient = async () => ({
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: 'sub-external-hd',
+        email: 'owner@externaldomain.example',
+        email_verified: true,
+        hd: 'externaldomain.example',
+        name: 'Workspace Owner',
+        nonce: n4.nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const hdRes = await httpRequest('/api/v1/provider-auth/google', {
+        method: 'POST',
+        headers: { 'x-wareshop-test-suite': 'link-hd-allow' },
+        body: { idToken: SAMPLE_JWT, nonce: n4.nonce, attemptToken: n4.attemptToken },
+      });
+      assert(
+        hdRes.status === 200 && hdRes.body?.data?.id === String(extOtp._id) && hdRes.body?.data?.authProvider === 'BOTH',
+        `Expected Workspace hd link 200, got ${hdRes.status}`
+      );
     });
 
     await test('5. Phone conflict returns 409 PHONE_CONFLICT without creating duplicate account', async () => {
@@ -386,13 +554,26 @@ async function run() {
     });
   } finally {
     googleAuthService._verifyWithOAuthClient = savedVerifyDelegate;
+    OAuth2Client.prototype.getFederatedSignonCertsAsync = originalGetCerts;
+    globalThis.fetch = realFetch;
     if (savedClientId !== undefined) process.env.GOOGLE_CLIENT_ID = savedClientId;
     else delete process.env.GOOGLE_CLIENT_ID;
 
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }
-    await mongoose.connection.dropDatabase();
+    if (
+      createdTempDbName &&
+      createdTempDbName === ISOLATED_DB_NAME &&
+      /^ws_gtest_[a-z0-9_]+$/i.test(createdTempDbName) &&
+      mongoose.connection.readyState === 1 &&
+      mongoose.connection.name === createdTempDbName
+    ) {
+      await mongoose.connection.dropDatabase();
+      console.log(`Cleaned up temporary test database: ${createdTempDbName}`);
+    } else if (createdTempDbName) {
+      console.warn(`Skipped dropDatabase: active DB did not match created temporary DB "${ISOLATED_DB_NAME}".`);
+    }
     await mongoose.disconnect();
   }
 

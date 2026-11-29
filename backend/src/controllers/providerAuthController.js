@@ -13,6 +13,13 @@ import {
 } from '../utils/validation.js';
 import { sendOtpEmail } from '../services/resendEmailService.js';
 import { verifyGoogleIdToken, googleAuthService } from '../services/googleAuthService.js';
+import {
+  isDuplicateKeyError,
+  getDuplicateKeyField,
+  isLegacyNullPhoneIndexConflict,
+  assertPhoneNotClaimedByOtherAccount,
+  mapProviderAccountSaveError,
+} from '../services/providerPhoneService.js';
 
 const PROVIDER_COOKIE_NAME = 'wareshop_provider_session';
 const PHONE_REGEX = /^[6-9]\d{9}$/;
@@ -40,22 +47,6 @@ function safeEqualHex(a, b) {
   } catch {
     return false;
   }
-}
-
-function isDuplicateKeyError(err) {
-  return Boolean(err && (err.code === 11000 || err.code === 11001));
-}
-
-function getDuplicateKeyField(err) {
-  const patternKeys = err?.keyPattern ? Object.keys(err.keyPattern) : [];
-  if (patternKeys.length > 0) return patternKeys[0];
-  const valueKeys = err?.keyValue ? Object.keys(err.keyValue) : [];
-  if (valueKeys.length > 0) return valueKeys[0];
-  const msg = String(err?.message || '');
-  if (/\bphone_1\b|dup key:\s*\{\s*phone\s*:/i.test(msg)) return 'phone';
-  if (/\bgoogleId_1\b|dup key:\s*\{\s*googleId\s*:/i.test(msg)) return 'googleId';
-  if (/\bemail_1\b|dup key:\s*\{\s*email\s*:/i.test(msg)) return 'email';
-  return '';
 }
 
 function getProviderCookieOptions() {
@@ -155,7 +146,7 @@ export async function requestOtp(req, res, next) {
     }
 
     // 3. Enforce per-IP hourly abuse cap
-    const requestIp = String(req.ip || '').trim();
+    const requestIp = String(req.ip || '').trim().slice(0, 64);
     if (requestIp) {
       const ipHourCount = await OtpChallenge.countDocuments({
         requestIp,
@@ -365,7 +356,7 @@ export async function registerProvider(req, res, next) {
     const verificationToken =
       typeof req.body?.verificationToken === 'string' ? req.body.verificationToken.trim() : '';
 
-    if (!isValidEmail(email) || !verificationToken) {
+    if (!isValidEmail(email) || !/^[a-f0-9]{64}$/i.test(verificationToken)) {
       return errorResponse(res, 'A valid email verification is required', 403);
     }
 
@@ -382,11 +373,49 @@ export async function registerProvider(req, res, next) {
     const cleanName =
       typeof req.body?.name === 'string' ? sanitizeString(req.body.name).slice(0, 100) : '';
 
+    const tokenHash = hashToken(verificationToken);
+    const now = new Date();
+
+    // Non-consuming verification check first so recoverable client errors (e.g. 409 PHONE_CONFLICT)
+    // do not burn the single-use verificationToken before the user fixes their phone number.
+    const preCheck = await OtpChallenge.findOne({
+      channel: 'EMAIL',
+      email,
+      authorizationHash: tokenHash,
+      verifiedAt: { $ne: null },
+      consumedAt: null,
+      authorizationExpiresAt: { $gt: now },
+    });
+
+    if (!preCheck) {
+      return errorResponse(res, 'A valid email verification is required', 403);
+    }
+
+    let account = await ProviderAccount.findOne({ email, emailVerified: true });
+
+    if (cleanPhone && (!account || !account.phone)) {
+      const phoneOwner = await ProviderAccount.findOne({
+        phone: cleanPhone,
+        ...(account ? { _id: { $ne: account._id } } : {}),
+      }).lean();
+      if (phoneOwner) {
+        return errorResponse(
+          res,
+          'This mobile number is already associated with another provider account.',
+          409,
+          null,
+          'PHONE_CONFLICT'
+        );
+      }
+    }
+
+    // Consume authorization token atomically before issuing session or mutating ProviderAccount
     const challenge = await OtpChallenge.findOneAndUpdate(
       {
+        _id: preCheck._id,
         channel: 'EMAIL',
         email,
-        authorizationHash: hashToken(verificationToken),
+        authorizationHash: tokenHash,
         verifiedAt: { $ne: null },
         consumedAt: null,
         authorizationExpiresAt: { $gt: new Date() },
@@ -405,23 +434,9 @@ export async function registerProvider(req, res, next) {
     const sessionExpiresAt = new Date(Date.now() + sessionDurationHours * 60 * 60 * 1000);
     const verifiedTimestamp = challenge.verifiedAt || new Date();
 
-    let account = await ProviderAccount.findOne({ email, emailVerified: true });
     let isNewAccount = false;
 
     if (!account) {
-      if (cleanPhone) {
-        const phoneOwner = await ProviderAccount.findOne({ phone: cleanPhone }).lean();
-        if (phoneOwner) {
-          return errorResponse(
-            res,
-            'This mobile number is already associated with another provider account.',
-            409,
-            null,
-            'PHONE_CONFLICT'
-          );
-        }
-      }
-
       isNewAccount = true;
       const createPayload = {
         email,
@@ -445,9 +460,7 @@ export async function registerProvider(req, res, next) {
         account = await ProviderAccount.create(createPayload);
       } catch (createErr) {
         if (!isDuplicateKeyError(createErr)) throw createErr;
-        const dupField = getDuplicateKeyField(createErr);
-        const dupVal = createErr?.keyValue?.[dupField];
-        if (dupField === 'phone' && (!cleanPhone || dupVal === null || dupVal === '')) {
+        if (isLegacyNullPhoneIndexConflict(createErr, cleanPhone)) {
           logger.error(
             'Legacy non-partial phone_1 unique index blocked Email OTP account creation',
             { index: 'phone_1' }
@@ -460,6 +473,7 @@ export async function registerProvider(req, res, next) {
             'AUTH_TEMPORARILY_UNAVAILABLE'
           );
         }
+        const dupField = getDuplicateKeyField(createErr);
         if (dupField === 'phone') {
           return errorResponse(
             res,
@@ -520,15 +534,9 @@ export async function registerProvider(req, res, next) {
         await account.save();
       } catch (saveErr) {
         if (!isDuplicateKeyError(saveErr)) throw saveErr;
-        const dupField = getDuplicateKeyField(saveErr);
-        if (dupField === 'phone') {
-          return errorResponse(
-            res,
-            'This mobile number is already associated with another provider account.',
-            409,
-            null,
-            'PHONE_CONFLICT'
-          );
+        const mapped = mapProviderAccountSaveError(saveErr, cleanPhone || account.phone || '');
+        if (mapped) {
+          return errorResponse(res, mapped.message, mapped.statusCode, null, mapped.code);
         }
         throw saveErr;
       }
@@ -642,35 +650,13 @@ export async function googleAuthProvider(req, res, next) {
     }
 
     const { googleId, email, name: googleName } = verifiedGoogle;
+    // Fail closed: treat missing or non-true emailAuthoritative as non-authoritative
+    const isEmailAuthoritative = verifiedGoogle.emailAuthoritative === true;
 
     const [accountByGoogleId, accountByEmail] = await Promise.all([
       ProviderAccount.findOne({ googleId }),
       ProviderAccount.findOne({ email, emailVerified: true }),
     ]);
-
-    if (
-      accountByGoogleId &&
-      accountByEmail &&
-      String(accountByGoogleId._id) !== String(accountByEmail._id)
-    ) {
-      return errorResponse(
-        res,
-        'An account with this email already exists. Please use the sign-in method associated with your existing account.',
-        409,
-        null,
-        'GOOGLE_ACCOUNT_CONFLICT'
-      );
-    }
-
-    if (accountByEmail && accountByEmail.googleId && accountByEmail.googleId !== googleId) {
-      return errorResponse(
-        res,
-        'An account with this email already exists. Please use the sign-in method associated with your existing account.',
-        409,
-        null,
-        'GOOGLE_EMAIL_LINKED_TO_OTHER'
-      );
-    }
 
     if (accountByGoogleId && accountByGoogleId.email && accountByGoogleId.email !== email) {
       return errorResponse(
@@ -682,7 +668,45 @@ export async function googleAuthProvider(req, res, next) {
       );
     }
 
-    let account = accountByGoogleId || accountByEmail;
+    if (
+      accountByGoogleId &&
+      accountByEmail &&
+      String(accountByGoogleId._id) !== String(accountByEmail._id) &&
+      (accountByGoogleId.emailVerified || isEmailAuthoritative)
+    ) {
+      return errorResponse(
+        res,
+        'An account with this email already exists. Please use the sign-in method associated with your existing account.',
+        409,
+        null,
+        'GOOGLE_ACCOUNT_CONFLICT'
+      );
+    }
+
+    if (accountByEmail && accountByEmail.googleId && accountByEmail.googleId !== googleId) {
+      if (!accountByGoogleId) {
+        return errorResponse(
+          res,
+          'An account with this email already exists. Please use the sign-in method associated with your existing account.',
+          409,
+          null,
+          'GOOGLE_EMAIL_LINKED_TO_OTHER'
+        );
+      }
+    }
+
+    // Deny automatic linking to an existing verified Email OTP account unless Google is authoritative
+    if (!accountByGoogleId && accountByEmail && !isEmailAuthoritative) {
+      return errorResponse(
+        res,
+        'An account with this email already exists. Please sign in using Email OTP to access your existing provider account.',
+        409,
+        null,
+        'GOOGLE_EMAIL_LINK_REQUIRES_OTP'
+      );
+    }
+
+    let account = accountByGoogleId || (isEmailAuthoritative ? accountByEmail : null);
     let isNewAccount = false;
     let accountLinked = false;
 
@@ -694,6 +718,29 @@ export async function googleAuthProvider(req, res, next) {
 
     const linkAndUpdateExistingAccount = async (targetAccount) => {
       const hadGoogleId = Boolean(targetAccount.googleId);
+      if (!hadGoogleId && !isEmailAuthoritative) {
+        return {
+          conflict: true,
+          status: 409,
+          code: 'GOOGLE_EMAIL_LINK_REQUIRES_OTP',
+          message:
+            'An account with this email already exists. Please sign in using Email OTP to access your existing provider account.',
+        };
+      }
+      if (!targetAccount.phone && cleanPhone) {
+        const phoneOwner = await ProviderAccount.findOne({
+          phone: cleanPhone,
+          _id: { $ne: targetAccount._id },
+        }).lean();
+        if (phoneOwner) {
+          return {
+            conflict: true,
+            status: 409,
+            code: 'PHONE_CONFLICT',
+            message: 'This mobile number is already associated with another provider account.',
+          };
+        }
+      }
       if (!hadGoogleId) {
         // Atomic conditional link: succeeds only if no different Google identity was linked concurrently
         const linked = await ProviderAccount.findOneAndUpdate(
@@ -725,26 +772,30 @@ export async function googleAuthProvider(req, res, next) {
       targetAccount.sessionTokenHash = sessionTokenHash;
       targetAccount.sessionExpiresAt = sessionExpiresAt;
       targetAccount.lastLoginAt = now;
-      targetAccount.emailVerified = true;
-      if (!targetAccount.emailVerifiedAt) {
-        targetAccount.emailVerifiedAt = now;
+
+      // Never promote a non-authoritative Google claim into an independently trusted Email OTP identity
+      if (targetAccount.emailVerified) {
+        if (!targetAccount.emailVerifiedAt) {
+          targetAccount.emailVerifiedAt = now;
+        }
+      } else if (isEmailAuthoritative) {
+        const separateVerifiedOwner = await ProviderAccount.findOne({
+          email,
+          emailVerified: true,
+          _id: { $ne: targetAccount._id },
+        })
+          .select('_id')
+          .lean();
+        if (!separateVerifiedOwner) {
+          targetAccount.emailVerified = true;
+          targetAccount.emailVerifiedAt = targetAccount.emailVerifiedAt || now;
+        }
       }
+
       if (!targetAccount.verifiedAt) {
         targetAccount.verifiedAt = now;
       }
       if (!targetAccount.phone && cleanPhone) {
-        const phoneOwner = await ProviderAccount.findOne({
-          phone: cleanPhone,
-          _id: { $ne: targetAccount._id },
-        }).lean();
-        if (phoneOwner) {
-          return {
-            conflict: true,
-            status: 409,
-            code: 'PHONE_CONFLICT',
-            message: 'This mobile number is already associated with another provider account.',
-          };
-        }
         targetAccount.phone = cleanPhone;
         targetAccount.phoneVerified = false;
       }
@@ -807,8 +858,8 @@ export async function googleAuthProvider(req, res, next) {
         email,
         googleId,
         authProvider: 'GOOGLE',
-        emailVerified: true,
-        emailVerifiedAt: now,
+        emailVerified: isEmailAuthoritative,
+        emailVerifiedAt: isEmailAuthoritative ? now : null,
         phoneVerified: false,
         phoneVerifiedAt: null,
         verifiedAt: now,
@@ -864,7 +915,8 @@ export async function googleAuthProvider(req, res, next) {
         if (
           racedByGoogleId &&
           racedByEmail &&
-          String(racedByGoogleId._id) !== String(racedByEmail._id)
+          String(racedByGoogleId._id) !== String(racedByEmail._id) &&
+          (racedByGoogleId.emailVerified || isEmailAuthoritative)
         ) {
           return errorResponse(
             res,
@@ -875,7 +927,17 @@ export async function googleAuthProvider(req, res, next) {
           );
         }
 
-        const racedAccount = racedByGoogleId || racedByEmail;
+        if (!racedByGoogleId && racedByEmail && !isEmailAuthoritative) {
+          return errorResponse(
+            res,
+            'An account with this email already exists. Please sign in using Email OTP to access your existing provider account.',
+            409,
+            null,
+            'GOOGLE_EMAIL_LINK_REQUIRES_OTP'
+          );
+        }
+
+        const racedAccount = racedByGoogleId || (isEmailAuthoritative ? racedByEmail : null);
         if (
           !racedAccount ||
           (racedAccount.googleId && racedAccount.googleId !== googleId) ||
@@ -955,14 +1017,14 @@ export async function updateProviderProfile(req, res, next) {
 
     if (email !== undefined) {
       const cleanEmail = typeof email === 'string' ? normalizeEmail(email) : '';
-      if (account.emailVerified && cleanEmail !== account.email) {
+      if ((account.emailVerified || account.googleId) && cleanEmail !== account.email) {
         return errorResponse(
           res,
-          'Verified email address cannot be changed without re-verification.',
+          'Verified or linked sign-in email address cannot be changed without re-verification.',
           400
         );
       }
-      if (!account.emailVerified) {
+      if (!account.emailVerified && !account.googleId) {
         if (cleanEmail && (!isValidEmail(cleanEmail) || cleanEmail.length > 254)) {
           return errorResponse(res, 'Please provide a valid email address or leave blank', 400);
         }
@@ -985,18 +1047,16 @@ export async function updateProviderProfile(req, res, next) {
           return errorResponse(res, 'Please provide a valid 10-digit Indian mobile number', 400);
         }
         if (cleanPhone && cleanPhone !== account.phone) {
-          const phoneOwner = await ProviderAccount.findOne({
+          await assertPhoneNotClaimedByOtherAccount({
             phone: cleanPhone,
-            _id: { $ne: account._id },
-          }).lean();
-          if (phoneOwner) {
-            return errorResponse(
-              res,
-              'This mobile number is already associated with another provider account.',
-              409
-            );
-          }
+            excludeAccountId: account._id,
+          });
           account.phone = cleanPhone;
+        } else if (!cleanPhone && account.phone) {
+          // Allow clearing optional unverified mobile number on provider profile
+          account.phone = undefined;
+          account.phoneVerified = false;
+          account.phoneVerifiedAt = null;
         }
       }
     }
@@ -1008,7 +1068,15 @@ export async function updateProviderProfile(req, res, next) {
       account.name = sanitizeString(name).slice(0, 100);
     }
 
-    await account.save();
+    try {
+      await account.save();
+    } catch (saveErr) {
+      const mapped = mapProviderAccountSaveError(saveErr, account.phone || '');
+      if (mapped) {
+        return errorResponse(res, mapped.message, mapped.statusCode, null, mapped.code);
+      }
+      throw saveErr;
+    }
 
     return successResponse(
       res,

@@ -11,12 +11,69 @@
 import http from 'http';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import { OAuth2Client } from 'google-auth-library';
 
+// Enforce strict isolated test environment BEFORE importing env/app modules
+// Prevents dotenv in env.js from loading credentials from backend/.env
 process.env.NODE_ENV = 'test';
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/wareshop_mvp_isolated_test';
 process.env.MONGODB_DB_NAME = 'wareshop_mvp_isolated_test';
+process.env.CORS_ORIGIN = 'http://localhost:5173,http://localhost:3000';
+process.env.ADMIN_EMAIL = 'owner@wareshop.in';
+process.env.ADMIN_PASSWORD = 'Own3r#WareshopPassword2026!';
+process.env.ADMIN_AUTO_ROTATE_PASSWORD = 'false';
 process.env.OTP_HMAC_SECRET = 'test-hmac-secret-wareshop-2026-key-32bytes';
 process.env.RESEND_API_KEY = 're_test_wareshop_resend_key';
-process.env.RESEND_FROM_EMAIL = 'WARESHOP <no-reply@wareshop.in>';
+process.env.RESEND_FROM_EMAIL = 'WARESHOP <no-reply@test.wareshop.invalid>';
+process.env.RESEND_REPLY_TO = '';
+process.env.GOOGLE_CLIENT_ID = '';
+process.env.STORAGE_PROVIDER = 'local';
+process.env.CLOUDINARY_CLOUD_NAME = '';
+process.env.CLOUDINARY_API_KEY = '';
+process.env.CLOUDINARY_API_SECRET = '';
+
+// Block any accidental real MongoDB connections during in-memory MVP suite
+const realMongooseConnect = mongoose.connect.bind(mongoose);
+const realMongooseCreateConnection = mongoose.createConnection.bind(mongoose);
+mongoose.connect = async () => {
+  throw new Error('Blocked real MongoDB connection in isolated MVP test suite');
+};
+mongoose.createConnection = () => {
+  throw new Error('Blocked real MongoDB createConnection in isolated MVP test suite');
+};
+
+// Ephemeral offline RSA-2048 keypair for deterministic OAuth2Client cryptographic verification
+const TEST_GOOGLE_KID = 'test-google-kid-2026';
+const { publicKey: TEST_GOOGLE_PUBLIC_KEY, privateKey: TEST_GOOGLE_PRIVATE_KEY } =
+  crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+function signTestGoogleJwt(claims, { kid = TEST_GOOGLE_KID, corruptSignature = false } = {}) {
+  const b64url = (obj) =>
+    Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  const headerSegment = b64url({ alg: 'RS256', typ: 'JWT', kid });
+  const payloadSegment = b64url(claims);
+  const signingInput = `${headerSegment}.${payloadSegment}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signingInput);
+  signer.end();
+  let sig = signer.sign(TEST_GOOGLE_PRIVATE_KEY).toString('base64url');
+  if (corruptSignature) {
+    sig = `${sig.slice(0, -4)}AAAA`;
+  }
+  return `${signingInput}.${sig}`;
+}
+
+const originalGetFederatedSignonCertsAsync = OAuth2Client.prototype.getFederatedSignonCertsAsync;
+OAuth2Client.prototype.getFederatedSignonCertsAsync = async function () {
+  return {
+    certs: { [TEST_GOOGLE_KID]: TEST_GOOGLE_PUBLIC_KEY },
+    format: 'PEM',
+  };
+};
 
 const appModule = await import('./src/app.js');
 const app = appModule.default;
@@ -148,6 +205,41 @@ function matchesQuery(doc, query = {}) {
   return true;
 }
 
+function makeDupKeyError(field, value, indexName) {
+  const err = new Error(
+    `E11000 duplicate key error collection: wareshop.provideraccounts index: ${indexName} dup key: { ${field}: ${JSON.stringify(value)} }`
+  );
+  err.code = 11000;
+  err.keyPattern = { [field]: 1 };
+  err.keyValue = { [field]: value };
+  return err;
+}
+
+function assertProviderAccountUniqueIndexes(candidate, store, excludeId = null) {
+  const excludeStr = excludeId ? String(excludeId) : null;
+  for (const existing of store.values()) {
+    if (excludeStr && String(existing._id) === excludeStr) continue;
+    if (typeof candidate.phone === 'string' && candidate.phone.length > 0 && existing.phone === candidate.phone) {
+      throw makeDupKeyError('phone', candidate.phone, 'phone_1');
+    }
+    if (
+      candidate.emailVerified === true &&
+      existing.emailVerified === true &&
+      typeof candidate.email === 'string' &&
+      existing.email === candidate.email
+    ) {
+      throw makeDupKeyError('email', candidate.email, 'email_1');
+    }
+    if (
+      typeof candidate.googleId === 'string' &&
+      candidate.googleId.length > 0 &&
+      existing.googleId === candidate.googleId
+    ) {
+      throw makeDupKeyError('googleId', candidate.googleId, 'googleId_1');
+    }
+  }
+}
+
 function wrapDoc(Model, store, raw) {
   if (!raw) return null;
   let hydrated = raw;
@@ -172,6 +264,9 @@ function wrapDoc(Model, store, raw) {
       return copy;
     },
     async save() {
+      if (Model === ProviderAccount) {
+        assertProviderAccountUniqueIndexes(this, store, this._id);
+      }
       this.updatedAt = new Date();
       store.set(String(this._id), this);
       return this;
@@ -263,6 +358,9 @@ function attachStoreMethods(Model, store) {
 
   Model.create = async (data) => {
     const doc = wrapDoc(Model, store, { ...data });
+    if (Model === ProviderAccount) {
+      assertProviderAccountUniqueIndexes(doc, store, null);
+    }
     store.set(String(doc._id), doc);
     return doc;
   };
@@ -270,11 +368,22 @@ function attachStoreMethods(Model, store) {
   Model.updateOne = async (filter, update, options = {}) => {
     const existing = Array.from(store.values()).find((d) => matchesQuery(d, filter));
     if (existing) {
-      if (update.$set) Object.assign(existing, update.$set);
+      const next = { ...existing };
+      if (update.$set) Object.assign(next, update.$set);
+      if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) delete next[k];
+      }
       if (update.$inc) {
         for (const [k, v] of Object.entries(update.$inc)) {
-          existing[k] = (existing[k] || 0) + v;
+          next[k] = (next[k] || 0) + v;
         }
+      }
+      if (Model === ProviderAccount) {
+        assertProviderAccountUniqueIndexes(next, store, existing._id);
+      }
+      Object.assign(existing, next);
+      if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) delete existing[k];
       }
       existing.updatedAt = new Date();
       store.set(String(existing._id), existing);
@@ -290,6 +399,9 @@ function attachStoreMethods(Model, store) {
       if (update.$setOnInsert) Object.assign(base, update.$setOnInsert);
       if (update.$set) Object.assign(base, update.$set);
       const created = wrapDoc(Model, store, base);
+      if (Model === ProviderAccount) {
+        assertProviderAccountUniqueIndexes(created, store, null);
+      }
       store.set(String(created._id), created);
       return { acknowledged: true, upsertedCount: 1 };
     }
@@ -300,6 +412,9 @@ function attachStoreMethods(Model, store) {
     const matches = Array.from(store.values()).filter((d) => matchesQuery(d, filter));
     for (const doc of matches) {
       if (update.$set) Object.assign(doc, update.$set);
+      if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) delete doc[k];
+      }
       doc.updatedAt = new Date();
       store.set(String(doc._id), doc);
     }
@@ -309,15 +424,33 @@ function attachStoreMethods(Model, store) {
   Model.findOneAndUpdate = async (filter, update, options = {}) => {
     const existing = Array.from(store.values()).find((d) => matchesQuery(d, filter));
     if (!existing) return null;
-    if (update.$set) Object.assign(existing, update.$set);
+    const next = { ...existing };
+    if (update.$set) Object.assign(next, update.$set);
+    if (update.$unset) {
+      for (const k of Object.keys(update.$unset)) delete next[k];
+    }
     if (update.$inc) {
       for (const [k, v] of Object.entries(update.$inc)) {
-        existing[k] = (existing[k] || 0) + v;
+        next[k] = (next[k] || 0) + v;
       }
+    }
+    if (Model === ProviderAccount) {
+      assertProviderAccountUniqueIndexes(next, store, existing._id);
+    }
+    Object.assign(existing, next);
+    if (update.$unset) {
+      for (const k of Object.keys(update.$unset)) delete existing[k];
     }
     existing.updatedAt = new Date();
     store.set(String(existing._id), existing);
     return options.new ? existing : existing;
+  };
+
+  Model.deleteOne = async (filter = {}) => {
+    const existing = Array.from(store.values()).find((d) => matchesQuery(d, filter));
+    if (!existing) return { acknowledged: true, deletedCount: 0 };
+    store.delete(String(existing._id));
+    return { acknowledged: true, deletedCount: 1 };
   };
 }
 
@@ -398,6 +531,19 @@ Admin.findOne = async (query = {}) => {
   return null;
 };
 
+Admin.findOneAndUpdate = async (filter = {}, update = {}) => {
+  const adm = Array.from(collections.admins.values()).find((doc) => matchesQuery(doc, filter));
+  if (!adm) return null;
+  if (update.$set) Object.assign(adm, update.$set);
+  if (update.$inc) {
+    for (const [k, v] of Object.entries(update.$inc)) {
+      adm[k] = (adm[k] || 0) + v;
+    }
+  }
+  collections.admins.set(adm.email, adm);
+  return adm;
+};
+
 ActivityLog.create = async (entry) => {
   const doc = { _id: new mongoose.Types.ObjectId(), createdAt: new Date(), ...entry };
   collections.activityLogs.unshift(doc);
@@ -422,29 +568,6 @@ let lastCapturedOtpByEmail = new Map();
 let lastOutboundEndpoint = null;
 let lastOutboundPayload = null;
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (input, init) => {
-  const urlStr = String(input);
-  lastOutboundEndpoint = urlStr;
-  if (urlStr.includes('fast2sms.com') || urlStr.includes('2factor.in')) {
-    throw new Error(`Unexpected legacy SMS/WhatsApp call detected: ${urlStr}`);
-  }
-  if (urlStr.includes('api.resend.com/emails')) {
-    const bodyJson = init?.body ? JSON.parse(String(init.body)) : {};
-    lastOutboundPayload = bodyJson;
-    const recipient = Array.isArray(bodyJson.to) ? String(bodyJson.to[0] || '').toLowerCase() : '';
-    const otpMatch = String(bodyJson.text || bodyJson.html || '').match(/\b(\d{6})\b/);
-    if (recipient && otpMatch) {
-      lastCapturedOtpByEmail.set(recipient, otpMatch[1]);
-    }
-    return new Response(
-      JSON.stringify({
-        id: `resend-email-${Date.now()}`,
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  }
-  return realFetch(input, init);
-};
 
 // Preserve real storageService methods for Cloudinary integration tests in Part E
 const realStorageUploadImage = storageService.uploadImage.bind(storageService);
@@ -467,6 +590,34 @@ const server = http.createServer(app);
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
 const BASE_URL = `http://127.0.0.1:${port}`;
+
+// Replace permissive fetch passthrough with fail-closed external firewall after ephemeral port is bound
+globalThis.fetch = async (input, init) => {
+  const urlStr = String(input);
+  lastOutboundEndpoint = urlStr;
+  if (urlStr.includes('fast2sms.com') || urlStr.includes('2factor.in')) {
+    throw new Error(`Unexpected legacy SMS/WhatsApp call detected: ${urlStr}`);
+  }
+  if (urlStr.startsWith(`${BASE_URL}/`) || urlStr === BASE_URL) {
+    return realFetch(input, init);
+  }
+  if (urlStr.includes('api.resend.com/emails')) {
+    const bodyJson = init?.body ? JSON.parse(String(init.body)) : {};
+    lastOutboundPayload = bodyJson;
+    const recipient = Array.isArray(bodyJson.to) ? String(bodyJson.to[0] || '').toLowerCase() : '';
+    const otpMatch = String(bodyJson.text || bodyJson.html || '').match(/\b(\d{6})\b/);
+    if (recipient && otpMatch) {
+      lastCapturedOtpByEmail.set(recipient, otpMatch[1]);
+    }
+    return new Response(
+      JSON.stringify({
+        id: `resend-email-${Date.now()}`,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+  throw new Error(`Blocked unexpected external HTTP request in test-mvp-complete: ${urlStr}`);
+};
 
 function httpRequest(reqPath, options = {}) {
   return new Promise((resolve, reject) => {
@@ -1927,13 +2078,51 @@ await test('F.3 Invalid, malformed, wrong-audience, wrong-issuer, expired, missi
     });
     assert(badFormatRes.status === 400, `Expected 400 for malformed token, got ${badFormatRes.status}`);
 
-    // 3. Real google-auth-library OAuth2Client rejects forged/unsigned JWT -> 401
+    // 3. Real google-auth-library OAuth2Client rejects forged/unsigned JWT, tampered signature, and unknown kid offline (401)
     const forgedRes = await httpRequest('/api/v1/provider-auth/google', {
       method: 'POST',
       headers: { 'x-wareshop-test-suite': 'google-invalid-2' },
       body: { idToken: SAMPLE_JWT_FORMAT_TOKEN, nonce: n0.nonce, attemptToken: n0.attemptToken },
     });
     assert(forgedRes.status === 401, `Expected 401 from OAuth2Client on forged JWT, got ${forgedRes.status}`);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tamperedSigJwt = signTestGoogleJwt(
+      {
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: 'google-sub-tampered',
+        email: 'tampered@gmail.com',
+        email_verified: true,
+        nonce: n0.nonce,
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+      },
+      { corruptSignature: true }
+    );
+    const tamperedRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-invalid-2b' },
+      body: { idToken: tamperedSigJwt, nonce: n0.nonce, attemptToken: n0.attemptToken },
+    });
+    assert(tamperedRes.status === 401, `Expected 401 from OAuth2Client on tampered RS256 signature, got ${tamperedRes.status}`);
+
+    const validSignedWrongAudJwt = signTestGoogleJwt({
+      iss: 'https://accounts.google.com',
+      aud: '9999999999-wrongaud.apps.googleusercontent.com',
+      sub: 'google-sub-signed-wrong-aud',
+      email: 'signedwrongaud@gmail.com',
+      email_verified: true,
+      nonce: n0.nonce,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const signedWrongAudRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-invalid-2c' },
+      body: { idToken: validSignedWrongAudJwt, nonce: n0.nonce, attemptToken: n0.attemptToken },
+    });
+    assert(signedWrongAudRes.status === 401, `Expected 401 from real OAuth2Client for signed JWT with wrong audience, got ${signedWrongAudRes.status}`);
 
     // 4. Wrong audience -> 401
     googleAuthService._verifyWithOAuthClient = async () => ({
@@ -2069,29 +2258,33 @@ await test('F.4 Unverified Google email claim (email_verified !== true) is rejec
   }
 });
 
-await test('F.5 Successful Google Sign-In creates provider account, issues session, ignores spoofed body fields, and never marks phoneVerified', async () => {
+await test('F.5 Successful Google Sign-In creates provider account, respects emailAuthoritative, ignores spoofed fields, and never marks phoneVerified', async () => {
   const savedClientId = process.env.GOOGLE_CLIENT_ID;
   const savedVerifyDelegate = googleAuthService._verifyWithOAuthClient;
   process.env.GOOGLE_CLIENT_ID = TEST_GOOGLE_CLIENT_ID;
 
   try {
+    // 1. Authoritative Workspace account (matching hd) -> emailVerified=true
     const issued = await requestServerGoogleNonce('google-success-nonce');
-    googleAuthService._verifyWithOAuthClient = async () => ({
+    const nowSec = Math.floor(Date.now() / 1000);
+    const signedValidJwt = signTestGoogleJwt({
       iss: 'https://accounts.google.com',
       aud: TEST_GOOGLE_CLIENT_ID,
       sub: 'google-sub-new-provider-1001',
       email: 'google.owner@warerent.in',
       email_verified: true,
+      hd: 'warerent.in',
       name: 'Anita Desai',
       nonce: issued.nonce,
-      exp: Math.floor(Date.now() / 1000) + 3600,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
     });
 
     const loginRes = await httpRequest('/api/v1/provider-auth/google', {
       method: 'POST',
       headers: { 'x-wareshop-test-suite': 'google-success-new' },
       body: {
-        idToken: SAMPLE_JWT_FORMAT_TOKEN,
+        idToken: signedValidJwt,
         nonce: issued.nonce,
         attemptToken: issued.attemptToken,
         phone: '9820777888',
@@ -2106,7 +2299,7 @@ await test('F.5 Successful Google Sign-In creates provider account, issues sessi
     const data = loginRes.body?.data;
     assert(data?.isNewAccount === true, 'Expected isNewAccount=true');
     assert(data?.email === 'google.owner@warerent.in', 'Must use verified Google token email, never req.body.email');
-    assert(data?.emailVerified === true, 'Expected emailVerified=true');
+    assert(data?.emailVerified === true, 'Expected emailVerified=true for authoritative Workspace hd');
     assert(data?.phone === '9820777888', 'Expected optional valid phone to be saved');
     assert(data?.phoneVerified === false, 'Google Sign-In must NEVER mark phoneVerified=true');
     assert(data?.googleLinked === true && data?.authProvider === 'GOOGLE', 'Expected googleLinked=true and authProvider=GOOGLE');
@@ -2131,6 +2324,90 @@ await test('F.5 Successful Google Sign-In creates provider account, issues sessi
       headers: { Authorization: `Bearer ${data.token}` },
     });
     assert(dashRes.status === 200 && dashRes.body?.data?.account?.email === 'google.owner@warerent.in', 'Expected /provider-portal/dashboard to succeed with Google session');
+
+    // 2. Non-authoritative Google email (no hd on external domain) must NOT create a trusted emailVerified=true identity
+    const extIssued = await requestServerGoogleNonce('google-ext-nonauth-new');
+    const extJwt = signTestGoogleJwt({
+      iss: 'https://accounts.google.com',
+      aud: TEST_GOOGLE_CLIENT_ID,
+      sub: 'google-sub-external-nonauth-1',
+      email: 'external.user@customcorp.example',
+      email_verified: true,
+      name: 'External User',
+      nonce: extIssued.nonce,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const extRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-ext-nonauth-new' },
+      body: {
+        idToken: extJwt,
+        nonce: extIssued.nonce,
+        attemptToken: extIssued.attemptToken,
+      },
+    });
+    assert(extRes.status === 201, `Expected 201 for non-authoritative new Google account, got ${extRes.status}`);
+    assert(
+      extRes.body?.data?.emailVerified === false && extRes.body?.data?.authProvider === 'GOOGLE',
+      'Non-authoritative external Google email must NOT receive emailVerified=true'
+    );
+
+    // Returning login via Google sub still authenticates and preserves emailVerified=false
+    const extRetIssued = await requestServerGoogleNonce('google-ext-nonauth-ret');
+    const extRetJwt = signTestGoogleJwt({
+      iss: 'https://accounts.google.com',
+      aud: TEST_GOOGLE_CLIENT_ID,
+      sub: 'google-sub-external-nonauth-1',
+      email: 'external.user@customcorp.example',
+      email_verified: true,
+      name: 'External User',
+      nonce: extRetIssued.nonce,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const extRetRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-ext-nonauth-ret' },
+      body: {
+        idToken: extRetJwt,
+        nonce: extRetIssued.nonce,
+        attemptToken: extRetIssued.attemptToken,
+      },
+    });
+    assert(
+      extRetRes.status === 200 &&
+        extRetRes.body?.data?.isNewAccount === false &&
+        extRetRes.body?.data?.emailVerified === false,
+      'Returning Google sub login must succeed while keeping non-authoritative emailVerified=false'
+    );
+
+    // Real domain owner can still independently register via Email OTP without colliding with or logging into the Google-only record
+    await httpRequest('/api/v1/provider-auth/otp/send', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '203.0.113.190' },
+      body: { email: 'external.user@customcorp.example' },
+    });
+    const extOtp = lastCapturedOtpByEmail.get('external.user@customcorp.example');
+    const extVerify = await httpRequest('/api/v1/provider-auth/otp/verify', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '203.0.113.190' },
+      body: { email: 'external.user@customcorp.example', otp: extOtp },
+    });
+    const extOtpReg = await httpRequest('/api/v1/provider-auth/register', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '203.0.113.190' },
+      body: {
+        email: 'external.user@customcorp.example',
+        verificationToken: extVerify.body?.data?.verificationToken,
+      },
+    });
+    assert(
+      extOtpReg.status === 201 &&
+        extOtpReg.body?.data?.id !== extRes.body?.data?.id &&
+        extOtpReg.body?.data?.emailVerified === true,
+      'Real domain owner registering via Email OTP must get an isolated emailVerified=true account'
+    );
   } finally {
     googleAuthService._verifyWithOAuthClient = savedVerifyDelegate;
     if (savedClientId !== undefined) process.env.GOOGLE_CLIENT_ID = savedClientId;
@@ -2138,9 +2415,10 @@ await test('F.5 Successful Google Sign-In creates provider account, issues sessi
   }
 });
 
-await test('F.6 Safe account linking & duplicate account prevention for existing Email-OTP provider', async () => {
+await test('F.6 Authoritative email linking succeeds (Gmail, Googlemail, matching hd) while non-authoritative linking is denied without session issuance', async () => {
   const savedClientId = process.env.GOOGLE_CLIENT_ID;
   const savedVerifyDelegate = googleAuthService._verifyWithOAuthClient;
+  const savedVerifyIdToken = googleAuthService.verifyIdToken;
   process.env.GOOGLE_CLIENT_ID = TEST_GOOGLE_CLIENT_ID;
 
   try {
@@ -2148,6 +2426,94 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
     assert(beforeCount === 1, 'Expected existing Email-OTP provider2 account to exist');
     const existingBefore = await ProviderAccount.findOne({ email: provider2Email }).lean();
 
+    // 1. Non-authoritative external-domain email without hd MUST BE DENIED (409) with NO session issued
+    const nNonAuth = await requestServerGoogleNonce('google-link-nonauth-1');
+    googleAuthService._verifyWithOAuthClient = async () => ({
+      iss: 'https://accounts.google.com',
+      aud: TEST_GOOGLE_CLIENT_ID,
+      sub: 'google-sub-nonauth-attempt',
+      email: provider2Email.toUpperCase(),
+      email_verified: true,
+      name: 'External Attacker',
+      nonce: nNonAuth.nonce,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const nonAuthRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-link-nonauth-1' },
+      body: {
+        idToken: SAMPLE_JWT_FORMAT_TOKEN,
+        nonce: nNonAuth.nonce,
+        attemptToken: nNonAuth.attemptToken,
+      },
+    });
+    assert(
+      nonAuthRes.status === 409 &&
+        nonAuthRes.body?.code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP' &&
+        !nonAuthRes.body?.data?.token &&
+        !nonAuthRes.headers['set-cookie'],
+      `Expected 409 GOOGLE_EMAIL_LINK_REQUIRES_OTP with zero session/cookie, got ${nonAuthRes.status} ${JSON.stringify(nonAuthRes.body)}`
+    );
+
+    // 2. Mismatched hd claim MUST ALSO BE DENIED (409)
+    const nBadHd = await requestServerGoogleNonce('google-link-badhd');
+    googleAuthService._verifyWithOAuthClient = async () => ({
+      iss: 'https://accounts.google.com',
+      aud: TEST_GOOGLE_CLIENT_ID,
+      sub: 'google-sub-badhd-attempt',
+      email: provider2Email,
+      email_verified: true,
+      hd: 'othercorp.com',
+      nonce: nBadHd.nonce,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const badHdRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-link-badhd' },
+      body: {
+        idToken: SAMPLE_JWT_FORMAT_TOKEN,
+        nonce: nBadHd.nonce,
+        attemptToken: nBadHd.attemptToken,
+      },
+    });
+    assert(
+      badHdRes.status === 409 &&
+        badHdRes.body?.code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP' &&
+        !badHdRes.headers['set-cookie'],
+      `Expected 409 for mismatched hd claim, got ${badHdRes.status}`
+    );
+
+    // 3. Missing emailAuthoritative property from verifier MUST fail closed (treated non-authoritative)
+    const nMissingAuth = await requestServerGoogleNonce('google-link-missing-auth');
+    googleAuthService.verifyIdToken = async ({ expectedNonce }) => ({
+      googleId: 'google-sub-missing-auth-flag',
+      email: provider2Email,
+      emailVerified: true,
+      // emailAuthoritative intentionally omitted
+      nonce: expectedNonce,
+      name: 'Missing Flag',
+    });
+    const missingFlagRes = await httpRequest('/api/v1/provider-auth/google', {
+      method: 'POST',
+      headers: { 'x-wareshop-test-suite': 'google-link-missing-auth' },
+      body: {
+        idToken: SAMPLE_JWT_FORMAT_TOKEN,
+        nonce: nMissingAuth.nonce,
+        attemptToken: nMissingAuth.attemptToken,
+      },
+    });
+    assert(
+      missingFlagRes.status === 409 &&
+        missingFlagRes.body?.code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP' &&
+        !missingFlagRes.headers['set-cookie'],
+      `Expected missing emailAuthoritative to fail closed with 409, got ${missingFlagRes.status}`
+    );
+    googleAuthService.verifyIdToken = savedVerifyIdToken;
+
+    const midAccount = await ProviderAccount.findOne({ email: provider2Email }).lean();
+    assert(!midAccount.googleId && midAccount.authProvider === 'EMAIL_OTP', 'Denied linking attempts must leave provider2 unlinked');
+
+    // 4. Matching Workspace hd claim links atomically and preserves existing profile
     const issuedLink = await requestServerGoogleNonce('google-link-nonce-1');
     googleAuthService._verifyWithOAuthClient = async () => ({
       iss: 'https://accounts.google.com',
@@ -2155,6 +2521,7 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
       sub: 'google-sub-provider2-link',
       email: provider2Email.toUpperCase(),
       email_verified: true,
+      hd: 'NaviColdChain.IN',
       name: 'Overwritten Name Should Not Apply',
       nonce: issuedLink.nonce,
       exp: Math.floor(Date.now() / 1000) + 3600,
@@ -2170,7 +2537,7 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
       },
     });
 
-    assert(linkRes.status === 200, `Expected 200 on linking existing account, got ${linkRes.status}`);
+    assert(linkRes.status === 200, `Expected 200 on authoritative Workspace hd link, got ${linkRes.status}`);
     const data = linkRes.body?.data;
     assert(data?.isNewAccount === false, 'Expected isNewAccount=false when linking existing account');
     assert(data?.accountLinked === true, 'Expected accountLinked=true on first Google link');
@@ -2188,7 +2555,45 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
     const afterCount = await ProviderAccount.countDocuments({ email: provider2Email });
     assert(afterCount === 1, 'Account linking must never create duplicate ProviderAccount records');
 
-    // Attempting to authenticate the same email with a DIFFERENT Google sub must be rejected (409)
+    // 5. Gmail and Googlemail authoritative account linking both succeed for existing Email-OTP accounts
+    for (const authDomain of ['gmail.com', 'googlemail.com']) {
+      const otpEmail = `authowner.${authDomain.split('.')[0]}@${authDomain}`;
+      const existingOtpAcc = await ProviderAccount.create({
+        email: otpEmail,
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
+        authProvider: 'EMAIL_OTP',
+        status: 'ACTIVE',
+      });
+      const nAuthDom = await requestServerGoogleNonce(`google-link-${authDomain}`);
+      googleAuthService._verifyWithOAuthClient = async () => ({
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: `google-sub-${authDomain.replace('.', '-')}`,
+        email: otpEmail,
+        email_verified: true,
+        nonce: nAuthDom.nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const resAuthDom = await httpRequest('/api/v1/provider-auth/google', {
+        method: 'POST',
+        headers: { 'x-wareshop-test-suite': `google-link-${authDomain}` },
+        body: {
+          idToken: SAMPLE_JWT_FORMAT_TOKEN,
+          nonce: nAuthDom.nonce,
+          attemptToken: nAuthDom.attemptToken,
+        },
+      });
+      assert(
+        resAuthDom.status === 200 &&
+          resAuthDom.body?.data?.id === String(existingOtpAcc._id) &&
+          resAuthDom.body?.data?.accountLinked === true &&
+          resAuthDom.body?.data?.authProvider === 'BOTH',
+        `Expected ${authDomain} Email-OTP account to link authoritatively, got ${resAuthDom.status}`
+      );
+    }
+
+    // 6. Attempting to authenticate the same email with a DIFFERENT Google sub must be rejected (409)
     const issuedConflict = await requestServerGoogleNonce('google-link-nonce-2');
     googleAuthService._verifyWithOAuthClient = async () => ({
       iss: 'https://accounts.google.com',
@@ -2196,6 +2601,7 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
       sub: 'google-sub-different-impostor',
       email: provider2Email,
       email_verified: true,
+      hd: 'navicoldchain.in',
       name: 'Impostor',
       nonce: issuedConflict.nonce,
       exp: Math.floor(Date.now() / 1000) + 3600,
@@ -2210,7 +2616,109 @@ await test('F.6 Safe account linking & duplicate account prevention for existing
       },
     });
     assert(conflictRes.status === 409, `Expected 409 when different Google sub claims already-linked email, got ${conflictRes.status}`);
+
+    // 7a. E11000 race recovery for non-authoritative claim rejects linking with 409 and issues no session
+    const raceOtpEmail = 'race.external@corp-domain.example';
+    await ProviderAccount.create({
+      email: raceOtpEmail,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      authProvider: 'EMAIL_OTP',
+      status: 'ACTIVE',
+    });
+    const nRace = await requestServerGoogleNonce('google-e11000-nonauth-race');
+    const origFindOne = ProviderAccount.findOne;
+    const origCreate = ProviderAccount.create;
+    let firstLookupSkipped = false;
+    ProviderAccount.findOne = (q = {}) => {
+      if (!firstLookupSkipped && q.email === raceOtpEmail && q.emailVerified === true) {
+        firstLookupSkipped = true;
+        return origFindOne({ _id: new mongoose.Types.ObjectId() });
+      }
+      return origFindOne(q);
+    };
+    ProviderAccount.create = async () => {
+      throw makeDupKeyError('email', raceOtpEmail, 'email_1');
+    };
+    try {
+      googleAuthService._verifyWithOAuthClient = async () => ({
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: 'google-sub-race-nonauth',
+        email: raceOtpEmail,
+        email_verified: true,
+        nonce: nRace.nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const raceRes = await httpRequest('/api/v1/provider-auth/google', {
+        method: 'POST',
+        headers: { 'x-wareshop-test-suite': 'google-e11000-nonauth-race' },
+        body: {
+          idToken: SAMPLE_JWT_FORMAT_TOKEN,
+          nonce: nRace.nonce,
+          attemptToken: nRace.attemptToken,
+        },
+      });
+      assert(
+        raceRes.status === 409 &&
+          raceRes.body?.code === 'GOOGLE_EMAIL_LINK_REQUIRES_OTP' &&
+          !raceRes.headers['set-cookie'],
+        `Expected E11000 race recovery to reject non-authoritative link with 409, got ${raceRes.status}`
+      );
+    } finally {
+      ProviderAccount.findOne = origFindOne;
+      ProviderAccount.create = origCreate;
+    }
+
+    // 7b. Authoritative E11000 email_1 race recovery (concurrent EMAIL_OTP creation) resolves idempotently (200)
+    const nRaceAuth = await requestServerGoogleNonce('google-e11000-auth-race');
+    const authRaceEmail = 'auth.race@gmail.com';
+    const racedOtpAcc = await ProviderAccount.create({
+      email: authRaceEmail,
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      authProvider: 'EMAIL_OTP',
+      status: 'ACTIVE',
+    });
+    let authLookupSkipped = false;
+    ProviderAccount.findOne = (q = {}) => {
+      if (!authLookupSkipped && q.email === authRaceEmail && q.emailVerified === true) {
+        authLookupSkipped = true;
+        return origFindOne({ _id: new mongoose.Types.ObjectId() });
+      }
+      return origFindOne(q);
+    };
+    try {
+      googleAuthService._verifyWithOAuthClient = async () => ({
+        iss: 'https://accounts.google.com',
+        aud: TEST_GOOGLE_CLIENT_ID,
+        sub: 'google-sub-race-auth-gmail',
+        email: authRaceEmail,
+        email_verified: true,
+        nonce: nRaceAuth.nonce,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const authRaceRes = await httpRequest('/api/v1/provider-auth/google', {
+        method: 'POST',
+        headers: { 'x-wareshop-test-suite': 'google-e11000-auth-race' },
+        body: {
+          idToken: SAMPLE_JWT_FORMAT_TOKEN,
+          nonce: nRaceAuth.nonce,
+          attemptToken: nRaceAuth.attemptToken,
+        },
+      });
+      assert(
+        authRaceRes.status === 200 &&
+          authRaceRes.body?.data?.id === String(racedOtpAcc._id) &&
+          authRaceRes.body?.data?.accountLinked === true &&
+          authRaceRes.body?.data?.authProvider === 'BOTH',
+        `Expected authoritative E11000 race recovery to link cleanly (200), got ${authRaceRes.status}`
+      );
+    } finally {
+      ProviderAccount.findOne = origFindOne;
+    }
   } finally {
+    googleAuthService.verifyIdToken = savedVerifyIdToken;
     googleAuthService._verifyWithOAuthClient = savedVerifyDelegate;
     if (savedClientId !== undefined) process.env.GOOGLE_CLIENT_ID = savedClientId;
     else delete process.env.GOOGLE_CLIENT_ID;
@@ -2238,6 +2746,7 @@ await test('F.7 Suspended provider account restrictions are preserved when signi
       sub: 'google-sub-suspended-provider1',
       email: provider1Email,
       email_verified: true,
+      hd: 'bhiwandilogistics.in',
       name: 'Rajesh Logistics',
       nonce: issuedSusp.nonce,
       exp: Math.floor(Date.now() / 1000) + 3600,
@@ -2556,8 +3065,399 @@ await test('F.9 Provider session rotation, expiration, logout invalidation, logi
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SUITE G: Phone Ownership Conflicts, Save Atomicity & OTP Registration Recovery
+// ─────────────────────────────────────────────────────────────────────────────
+await test('G.1 Cross-account phone conflict, normalization, clearing & portal account DTO parity', async () => {
+  const existingPhone = '9811223344';
+  const ownerAcc = await ProviderAccount.create({
+    email: 'phone.owner@warerent.in',
+    emailVerified: true,
+    emailVerifiedAt: new Date(),
+    phone: existingPhone,
+    phoneVerified: false,
+    authProvider: 'EMAIL_OTP',
+    status: 'ACTIVE',
+  });
+
+  // Create Google provider account without phone via server session
+  const googleToken = crypto.randomBytes(32).toString('hex');
+  const googleAcc = await ProviderAccount.create({
+    email: 'nophone.google@warerent.in',
+    emailVerified: true,
+    emailVerifiedAt: new Date(),
+    googleId: 'google-sub-phone-conflict-tester',
+    authProvider: 'GOOGLE',
+    status: 'ACTIVE',
+    sessionTokenHash: ProviderAccount.hashSessionToken(googleToken),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+
+  const leadCountBefore = collections.leads.size;
+
+  const baseListing = {
+    businessName: 'Phone Conflict Test Hub',
+    contactPerson: 'Kavita Rao',
+    category: 'Warehouse',
+    businessDescription: 'Temperature controlled cold chain storage hub for testing phone ownership.',
+    servicesOffered: ['Cold Chain'],
+    serviceAreas: ['Pune'],
+    city: 'Pune',
+    phone: `+91 ${existingPhone.slice(0, 5)} ${existingPhone.slice(5)}`,
+    consentToDisplayPhone: true,
+  };
+
+  // 1. POST /leads/partner with phone owned by another account -> 409 PHONE_CONFLICT and NO orphan Lead
+  const conflictLeadRes = await httpRequest('/api/v1/leads/partner', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: baseListing,
+  });
+  assert(conflictLeadRes.status === 409, `Expected 409 on POST /leads/partner phone conflict, got ${conflictLeadRes.status}`);
+  assert(
+    conflictLeadRes.body?.code === 'PHONE_CONFLICT',
+    `Expected PHONE_CONFLICT code, got ${JSON.stringify(conflictLeadRes.body)}`
+  );
+  assert(collections.leads.size === leadCountBefore, 'Conflicting POST /leads/partner must not create an orphan Lead');
+
+  // 2. POST /provider-portal/listings -> 409 PHONE_CONFLICT and NO orphan Lead
+  const conflictPortalRes = await httpRequest('/api/v1/provider-portal/listings', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: baseListing,
+  });
+  assert(conflictPortalRes.status === 409, `Expected 409 on POST /provider-portal/listings phone conflict, got ${conflictPortalRes.status}`);
+  assert(collections.leads.size === leadCountBefore, 'Conflicting portal listing submit must not create an orphan Lead');
+
+  // 3. Submit with own unused normalized +91 phone -> 201 and claims unverified phone
+  const ownPhone = '9811223355';
+  const ownCreateRes = await httpRequest('/api/v1/provider-portal/listings', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { ...baseListing, phone: `+91-${ownPhone}` },
+  });
+  assert(ownCreateRes.status === 201, `Expected 201 on valid normalized phone submit, got ${ownCreateRes.status}`);
+  const createdAppId = ownCreateRes.body?.data?.applicationId;
+  assert(createdAppId, 'Expected created applicationId');
+
+  // Same account submitting second listing with same normalized phone -> 201
+  const secondListingRes = await httpRequest('/api/v1/leads/partner', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { ...baseListing, businessName: 'Second Hub Same Account', phone: `0${ownPhone}` },
+  });
+  assert(secondListingRes.status === 201, `Same account second listing must succeed (201), got ${secondListingRes.status}`);
+
+  // 4. PUT /provider-portal/listings/:id attempting to use ownerAcc's phone -> 409 PHONE_CONFLICT
+  const conflictEditRes = await httpRequest(`/api/v1/provider-portal/listings/${createdAppId}`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { ...baseListing, phone: existingPhone },
+  });
+  assert(conflictEditRes.status === 409, `Expected 409 on PUT listing phone conflict, got ${conflictEditRes.status}`);
+  assert(
+    collections.leads.get(createdAppId)?.phone === ownPhone,
+    'Conflicting PUT listing edit must not overwrite stored phone'
+  );
+
+  // 5. PUT /provider-auth/profile phone conflict -> 409 PHONE_CONFLICT
+  const conflictProfRes = await httpRequest('/api/v1/provider-auth/profile', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { phone: `91${existingPhone}` },
+  });
+  assert(conflictProfRes.status === 409, `Expected 409 on PUT profile phone conflict, got ${conflictProfRes.status}`);
+  assert(conflictProfRes.body?.code === 'PHONE_CONFLICT', `Expected PHONE_CONFLICT code on profile update, got ${JSON.stringify(conflictProfRes.body)}`);
+
+  // 6. PUT /provider-auth/profile blocks email change on Google-linked account -> 400
+  const emailChangeRes = await httpRequest('/api/v1/provider-auth/profile', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { email: 'changed.google@warerent.in' },
+  });
+  assert(emailChangeRes.status === 400, `Expected 400 when changing email on Google-linked account, got ${emailChangeRes.status}`);
+
+  // 7. PUT /provider-auth/profile clears unverified phone -> succeeds and leaves phoneVerified false
+  const clearPhoneRes = await httpRequest('/api/v1/provider-auth/profile', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${googleToken}` },
+    body: { phone: '' },
+  });
+  assert(clearPhoneRes.status === 200, `Expected 200 when clearing unverified phone, got ${clearPhoneRes.status}`);
+  assert(!clearPhoneRes.body?.data?.phone, 'Cleared unverified phone should be empty in response');
+  assert(!collections.providerAccounts.get(String(googleAcc._id))?.phone, 'Cleared unverified phone should be removed from account');
+
+  // 8. Verified phone cannot be changed OR cleared via PUT /provider-auth/profile -> 400
+  const verifiedToken = crypto.randomBytes(32).toString('hex');
+  await ProviderAccount.create({
+    email: 'verified.phone@warerent.in',
+    emailVerified: true,
+    phone: '9811223366',
+    phoneVerified: true,
+    sessionTokenHash: ProviderAccount.hashSessionToken(verifiedToken),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+  const clearVerifiedRes = await httpRequest('/api/v1/provider-auth/profile', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${verifiedToken}` },
+    body: { phone: '' },
+  });
+  assert(clearVerifiedRes.status === 400, `Expected 400 when clearing verified phone, got ${clearVerifiedRes.status}`);
+
+  // 9. GET /provider-portal/dashboard exposes googleLinked and authProvider consistently
+  const dashRes = await httpRequest('/api/v1/provider-portal/dashboard', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${googleToken}` },
+  });
+  assert(dashRes.status === 200, `Expected 200 on portal dashboard, got ${dashRes.status}`);
+  assert(
+    dashRes.body?.data?.account?.googleLinked === true &&
+      dashRes.body?.data?.account?.authProvider === 'GOOGLE',
+    'Expected googleLinked and authProvider in portal dashboard account DTO'
+  );
+
+  // Clean up test accounts
+  collections.providerAccounts.delete(String(ownerAcc._id));
+  collections.providerAccounts.delete(String(googleAcc._id));
+});
+
+await test('G.2 Account save race (E11000) or persistence failure prevents inconsistent listing creation', async () => {
+  const token = crypto.randomBytes(32).toString('hex');
+  const acc = await ProviderAccount.create({
+    email: 'race.save@warerent.in',
+    emailVerified: true,
+    googleId: 'google-sub-save-failure',
+    authProvider: 'GOOGLE',
+    status: 'ACTIVE',
+    sessionTokenHash: ProviderAccount.hashSessionToken(token),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+
+  const liveDoc = collections.providerAccounts.get(String(acc._id));
+  const originalSave = liveDoc.save.bind(liveDoc);
+  const leadsBefore = collections.leads.size;
+
+  const listingBody = {
+    businessName: 'Save Failure Test Depot',
+    contactPerson: 'Suresh Iyer',
+    category: 'Warehouse',
+    businessDescription: 'Testing atomic rollback when ProviderAccount save fails during submit.',
+    servicesOffered: ['Storage'],
+    serviceAreas: ['Chennai'],
+    city: 'Chennai',
+    phone: '9833445566',
+    consentToDisplayPhone: true,
+  };
+
+  try {
+    // 1. E11000 duplicate phone race error during save -> 409 PHONE_CONFLICT, 0 orphan leads
+    liveDoc.save = async () => {
+      const err = new Error('E11000 duplicate key error collection: phone_1 dup key: { phone: "9833445566" }');
+      err.code = 11000;
+      err.keyPattern = { phone: 1 };
+      err.keyValue = { phone: '9833445566' };
+      throw err;
+    };
+    const raceRes = await httpRequest('/api/v1/leads/partner', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: listingBody,
+    });
+    assert(raceRes.status === 409, `Expected 409 on E11000 save race, got ${raceRes.status}: ${JSON.stringify(raceRes.body)}`);
+    assert(raceRes.body?.code === 'PHONE_CONFLICT', `Expected PHONE_CONFLICT on E11000 save race, got ${JSON.stringify(raceRes.body)}`);
+    assert(collections.leads.size === leadsBefore, 'E11000 save failure must not leave orphan Lead');
+
+    // 2. Generic save error -> 500, 0 orphan leads
+    liveDoc.save = async () => {
+      throw new Error('Injected transient Mongo write error');
+    };
+    const errRes = await httpRequest('/api/v1/provider-portal/listings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: listingBody,
+    });
+    assert(errRes.status >= 500, `Expected 500 on injected save failure, got ${errRes.status}`);
+    assert(collections.leads.size === leadsBefore, 'Account save error must not leave orphan Lead');
+  } finally {
+    liveDoc.save = originalSave;
+    collections.providerAccounts.delete(String(acc._id));
+  }
+});
+
+await test('G.3 Registration preserves OTP verificationToken after 409 PHONE_CONFLICT, blocks concurrent replay & preserves SUSPENDED status', async () => {
+  const existingPhone = '9844556677';
+  const phoneOwner = await ProviderAccount.create({
+    email: 'existing.phone.holder@warerent.in',
+    emailVerified: true,
+    phone: existingPhone,
+    status: 'ACTIVE',
+  });
+
+  const targetEmail = 'retry.register@warerent.in';
+  // Mock long req.ip / proxy header handling (>64 chars) & request OTP
+  const reqOtpRes = await httpRequest('/api/v1/provider-auth/otp/request', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': `${'2001:db8::'.repeat(8)}1` },
+    body: { email: targetEmail },
+  });
+  assert(reqOtpRes.status === 200, `Expected 200 on OTP request even with long IP, got ${reqOtpRes.status}`);
+
+  const challengeDoc = Array.from(collections.otpChallenges.values()).find(
+    (c) => c.email === targetEmail && c.deliveryStatus === 'SENT'
+  );
+  assert(challengeDoc && challengeDoc.requestIp.length <= 64, 'Expected requestIp clipped cleanly <= 64 chars');
+
+  const rawOtp = lastCapturedOtpByEmail.get(targetEmail);
+  assert(rawOtp, 'Expected captured OTP for retry test');
+
+  const verifyRes = await httpRequest('/api/v1/provider-auth/otp/verify', {
+    method: 'POST',
+    body: { email: targetEmail, otp: rawOtp },
+  });
+  assert(verifyRes.status === 200, `Expected 200 on OTP verify, got ${verifyRes.status}`);
+  const vToken = verifyRes.body?.data?.verificationToken;
+  assert(vToken, 'Expected verificationToken');
+
+  // 1. Register with conflicting phone -> 409 PHONE_CONFLICT, token NOT consumed
+  const conflictReg = await httpRequest('/api/v1/provider-auth/register', {
+    method: 'POST',
+    body: { email: targetEmail, verificationToken: vToken, phone: existingPhone, name: 'Retry Owner' },
+  });
+  assert(conflictReg.status === 409, `Expected 409 PHONE_CONFLICT on register, got ${conflictReg.status}`);
+  assert(challengeDoc.consumedAt === null, 'verificationToken must NOT be consumed after 409 PHONE_CONFLICT');
+
+  // 2. Concurrent retry with free phone using same vToken: exactly 1 succeeds (201) and 1 fails (403)
+  const [raceA, raceB] = await Promise.all([
+    httpRequest('/api/v1/provider-auth/register', {
+      method: 'POST',
+      body: { email: targetEmail, verificationToken: vToken, phone: '9844556688', name: 'Retry Owner' },
+    }),
+    httpRequest('/api/v1/provider-auth/register', {
+      method: 'POST',
+      body: { email: targetEmail, verificationToken: vToken, phone: '9844556688', name: 'Retry Owner' },
+    }),
+  ]);
+  const statuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+  assert(
+    statuses[0] === 201 && statuses[1] === 403,
+    `Expected concurrent register race statuses [201, 403], got [${statuses.join(', ')}]`
+  );
+
+  // 3. Suspended Email OTP account preserves SUSPENDED status and blocks mutations
+  const suspEmail = 'suspended.otp.provider@warerent.in';
+  await ProviderAccount.create({
+    email: suspEmail,
+    emailVerified: true,
+    emailVerifiedAt: new Date(),
+    authProvider: 'EMAIL_OTP',
+    status: 'SUSPENDED',
+    suspensionReason: 'Compliance verification hold',
+    suspendedAt: new Date(),
+  });
+  await httpRequest('/api/v1/provider-auth/otp/request', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '203.0.113.210' },
+    body: { email: suspEmail },
+  });
+  const suspVerify = await httpRequest('/api/v1/provider-auth/otp/verify', {
+    method: 'POST',
+    body: { email: suspEmail, otp: lastCapturedOtpByEmail.get(suspEmail) },
+  });
+  const suspReg = await httpRequest('/api/v1/provider-auth/register', {
+    method: 'POST',
+    body: { email: suspEmail, verificationToken: suspVerify.body?.data?.verificationToken },
+  });
+  assert(suspReg.status === 200, `Expected 200 login on suspended OTP account, got ${suspReg.status}`);
+  assert(suspReg.body?.data?.status === 'SUSPENDED', 'Suspended OTP account must preserve SUSPENDED status');
+  const suspProfileMut = await httpRequest('/api/v1/provider-auth/profile', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${suspReg.body?.data?.token}` },
+    body: { name: 'Bypass' },
+  });
+  assert(suspProfileMut.status === 403, `Suspended OTP account profile edit must return 403, got ${suspProfileMut.status}`);
+
+  collections.providerAccounts.delete(String(phoneOwner._id));
+});
+
+await test('G.4 Public listing gallery supports string URLs and {url} objects; reactivate enforces state machine', async () => {
+  const slugStr = `gallery-str-${Date.now()}`;
+  const doc = await Provider.create({
+    businessName: 'Gallery Compat Warehouse',
+    providerName: 'Vikram Sethi',
+    slug: slugStr,
+    description: 'Testing string gallery serialization cleanly on public endpoints.',
+    category: 'Warehouse',
+    categorySlug: 'warehouse',
+    services: ['Storage'],
+    contactNumber: '9866554433',
+    email: 'gallery@warerent.in',
+    city: 'Mumbai',
+    status: 'PUBLISHED',
+    verificationStatus: 'VERIFIED',
+    publicationStatus: 'PUBLISHED',
+    publishedAt: new Date(),
+    gallery: ['https://res.cloudinary.com/demo/image/upload/v1/warerent-str.jpg', ''],
+  });
+
+  const detailStr = await httpRequest(`/api/v1/providers/${slugStr}`);
+  assert(detailStr.status === 200, `Expected 200 on string-gallery detail, got ${detailStr.status}`);
+  const strUrls = (detailStr.body?.data?.gallery || []).map((g) => g.url);
+  assert(
+    strUrls.length === 1 && strUrls[0] === 'https://res.cloudinary.com/demo/image/upload/v1/warerent-str.jpg',
+    `Expected normalized string gallery URL object, got ${JSON.stringify(detailStr.body?.data?.gallery)}`
+  );
+
+  // Also verify legacy { url } gallery objects stored directly in MongoDB normalize cleanly
+  const slugObj = `gallery-obj-${Date.now()}`;
+  const objId = new mongoose.Types.ObjectId();
+  collections.providers.set(
+    String(objId),
+    wrapDoc(null, collections.providers, {
+      _id: objId,
+      businessName: 'Legacy Gallery Warehouse',
+      providerName: 'Meera Joshi',
+      slug: slugObj,
+      description: 'Testing legacy {url} gallery object serialization cleanly.',
+      category: 'Warehouse',
+      categorySlug: 'warehouse',
+      services: ['Storage'],
+      contactNumber: '9866554422',
+      city: 'Mumbai',
+      status: 'PUBLISHED',
+      verificationStatus: 'VERIFIED',
+      publicationStatus: 'PUBLISHED',
+      publishedAt: new Date(),
+      gallery: [{ url: 'https://res.cloudinary.com/demo/image/upload/v1/warerent-obj.jpg' }],
+    })
+  );
+
+  const detailObj = await httpRequest(`/api/v1/providers/${slugObj}`);
+  assert(detailObj.status === 200, `Expected 200 on object-gallery detail, got ${detailObj.status}`);
+  const objUrls = (detailObj.body?.data?.gallery || []).map((g) => g.url);
+  assert(
+    objUrls.length === 1 && objUrls[0] === 'https://res.cloudinary.com/demo/image/upload/v1/warerent-obj.jpg',
+    `Expected normalized legacy {url} gallery object, got ${JSON.stringify(detailObj.body?.data?.gallery)}`
+  );
+
+  // Reactivating a PUBLISHED (non-suspended) listing must return 409 invalid state transition
+  const invalidReactivate = await httpRequest(`/api/v1/admin/providers/${doc._id}/reactivate`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert(
+    invalidReactivate.status === 409,
+    `Expected 409 when calling reactivate on PUBLISHED listing, got ${invalidReactivate.status}`
+  );
+
+  collections.providers.delete(String(doc._id));
+  collections.providers.delete(String(objId));
+});
+
 await new Promise((resolve) => server.close(resolve));
 globalThis.fetch = realFetch;
+OAuth2Client.prototype.getFederatedSignonCertsAsync = originalGetFederatedSignonCertsAsync;
+mongoose.connect = realMongooseConnect;
+mongoose.createConnection = realMongooseCreateConnection;
 
 console.log('\n================================================================');
 console.log(` SUMMARY: ${passed} passed, ${failed} failed (Total: ${passed + failed})`);

@@ -1,5 +1,6 @@
 import { errorResponse } from '../utils/apiResponse.js';
 import { sanitizeString } from '../utils/referenceId.js';
+import { normalizeIndianPhone } from '../utils/validation.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[6-9]\d{9}$/;
@@ -93,7 +94,7 @@ export function buildPartnerLeadDto(raw = {}, authenticatedPhone = '') {
       : typeof raw.providerName === 'string'
       ? sanitizeString(raw.providerName).slice(0, 100)
       : '';
-  const rawPhone = raw.phone !== undefined ? String(raw.phone).replace(/\D/g, '') : authenticatedPhone;
+  const rawPhone = raw.phone !== undefined ? normalizeIndianPhone(raw.phone) : authenticatedPhone;
   const email = typeof raw.email === 'string' ? sanitizeString(raw.email).toLowerCase().slice(0, 120) : '';
   const category = typeof raw.category === 'string' ? sanitizeString(raw.category).slice(0, 80) : '';
   const isOtherCategory = category.toLowerCase() === 'other';
@@ -200,7 +201,7 @@ export const validatePartner = (req, res, next) => {
   // Business mobile number: locked when phoneVerified on account, otherwise validated as 10-digit Indian mobile
   const authenticatedPhone = req.providerAccount?.phone || '';
   const isPhoneVerified = Boolean(req.providerAccount?.phoneVerified);
-  const rawPhone = raw.phone !== undefined ? String(raw.phone).replace(/\D/g, '') : authenticatedPhone;
+  const rawPhone = raw.phone !== undefined ? normalizeIndianPhone(raw.phone) : authenticatedPhone;
 
   if (!rawPhone || !PHONE_REGEX.test(rawPhone)) {
     errors.push({

@@ -134,58 +134,184 @@ providerAccountSchema.statics.hashSessionToken = function (token) {
 };
 
 function hasPartialStringGtEmpty(expr, field) {
-  const f = expr?.[field];
-  return Boolean(f && f.$type === 'string' && f.$gt === '');
+  if (!expr || typeof expr !== 'object' || Object.keys(expr).length !== 1) return false;
+  const f = expr[field];
+  return Boolean(f && typeof f === 'object' && f.$type === 'string' && f.$gt === '');
 }
+
+function isExactSingleFieldKey(key, field) {
+  return Boolean(key && typeof key === 'object' && Object.keys(key).length === 1 && key[field] === 1);
+}
+
+export const PROVIDER_ACCOUNT_INDEX_SPECS = [
+  {
+    name: 'phone_1',
+    field: 'phone',
+    keys: { phone: 1 },
+    options: {
+      name: 'phone_1',
+      unique: true,
+      partialFilterExpression: { phone: { $type: 'string', $gt: '' } },
+    },
+    matches: (idx) =>
+      Boolean(
+        idx &&
+          idx.name === 'phone_1' &&
+          isExactSingleFieldKey(idx.key, 'phone') &&
+          idx.unique === true &&
+          !idx.sparse &&
+          hasPartialStringGtEmpty(idx.partialFilterExpression, 'phone')
+      ),
+    mismatchReason:
+      'Legacy or mismatched phone index lacks { name: "phone_1", unique: true, partialFilterExpression: { phone: { $type: "string", $gt: "" } } }',
+    missingReason: 'Missing phone_1 partial unique index',
+  },
+  {
+    name: 'email_1',
+    field: 'email',
+    keys: { email: 1 },
+    options: {
+      name: 'email_1',
+      unique: true,
+      partialFilterExpression: { emailVerified: true },
+    },
+    matches: (idx) =>
+      Boolean(
+        idx &&
+          idx.name === 'email_1' &&
+          isExactSingleFieldKey(idx.key, 'email') &&
+          idx.unique === true &&
+          !idx.sparse &&
+          idx.partialFilterExpression?.emailVerified === true &&
+          Object.keys(idx.partialFilterExpression).length === 1
+      ),
+    mismatchReason:
+      'Mismatched email index lacks { name: "email_1", unique: true, partialFilterExpression: { emailVerified: true } }',
+    missingReason: 'Missing email_1 partial unique index',
+  },
+  {
+    name: 'googleId_1',
+    field: 'googleId',
+    keys: { googleId: 1 },
+    options: {
+      name: 'googleId_1',
+      unique: true,
+      partialFilterExpression: { googleId: { $type: 'string', $gt: '' } },
+    },
+    matches: (idx) =>
+      Boolean(
+        idx &&
+          idx.name === 'googleId_1' &&
+          isExactSingleFieldKey(idx.key, 'googleId') &&
+          idx.unique === true &&
+          !idx.sparse &&
+          hasPartialStringGtEmpty(idx.partialFilterExpression, 'googleId')
+      ),
+    mismatchReason:
+      'Mismatched googleId index lacks { name: "googleId_1", unique: true, partialFilterExpression: { googleId: { $type: "string", $gt: "" } } }',
+    missingReason: 'Missing googleId_1 partial unique index',
+  },
+];
+
+const EXPECTED_KNOWN_INDEX_NAMES = new Set([
+  '_id_',
+  'phone_1',
+  'email_1',
+  'googleId_1',
+  'status_1',
+  'sessionTokenHash_1',
+]);
 
 /**
  * Read-only diagnostic that verifies MongoDB indexes on `provideraccounts` match the
- * partial-unique constraints defined in this schema (notably `phone_1`, which in legacy
- * deployments could be a non-partial unique index causing E11000 on `phone: null`).
+ * partial-unique constraints defined in this schema, including detecting custom-named
+ * conflicting indexes on phone/email/googleId without implicitly creating collections/indexes.
  */
-export async function inspectProviderAccountIndexes() {
-  const indexes = await ProviderAccount.collection.indexes();
-  const byName = Object.fromEntries(indexes.map((idx) => [idx.name, idx]));
+export async function inspectProviderAccountIndexes(options = {}) {
+  const col = options.collection || ProviderAccount.collection;
+  const colName = col?.collectionName || 'provideraccounts';
+
+  let collectionMissing = false;
+  let indexes = [];
+
+  if (!options.collection && mongoose.connection?.db) {
+    const existingCols = await mongoose.connection.db
+      .listCollections({ name: colName }, { nameOnly: true })
+      .toArray();
+    if (existingCols.length === 0) {
+      collectionMissing = true;
+    }
+  } else if (options.collectionExists === false) {
+    collectionMissing = true;
+  }
+
+  if (!collectionMissing) {
+    try {
+      indexes = await col.indexes();
+    } catch (err) {
+      if (err?.code === 26 || /ns does not exist|namespace.*not found/i.test(err?.message || '')) {
+        collectionMissing = true;
+        indexes = [];
+      } else {
+        throw err;
+      }
+    }
+  }
+
   const issues = [];
+  const managedIndexNames = new Set();
 
-  const phoneIdx = byName.phone_1;
-  if (!phoneIdx || !phoneIdx.unique || !hasPartialStringGtEmpty(phoneIdx.partialFilterExpression, 'phone')) {
-    issues.push({
-      index: 'phone_1',
-      reason: phoneIdx
-        ? 'Legacy or mismatched phone_1 index lacks partialFilterExpression { phone: { $type: "string", $gt: "" } }'
-        : 'Missing phone_1 partial unique index',
-      current: phoneIdx || null,
-    });
+  for (const spec of PROVIDER_ACCOUNT_INDEX_SPECS) {
+    // Match both by expected index name AND by key pattern on the target field
+    const relatedIndexes = indexes.filter(
+      (idx) => idx.name === spec.name || isExactSingleFieldKey(idx.key, spec.field)
+    );
+    for (const idx of relatedIndexes) {
+      managedIndexNames.add(idx.name);
+    }
+
+    const conforming = relatedIndexes.find((idx) => spec.matches(idx));
+    const conflicting = relatedIndexes.filter((idx) => !spec.matches(idx));
+
+    for (const badIdx of conflicting) {
+      issues.push({
+        index: badIdx.name,
+        field: spec.field,
+        action: badIdx.name === spec.name && !conforming ? 'DROP_AND_RECREATE' : 'DROP',
+        reason:
+          badIdx.name !== spec.name
+            ? `Conflicting custom-named index "${badIdx.name}" on "${spec.field}": ${spec.mismatchReason}`
+            : spec.mismatchReason,
+        current: badIdx,
+      });
+    }
+
+    if (!conforming) {
+      const alreadyMarkedRecreate = conflicting.some((idx) => idx.name === spec.name);
+      if (!alreadyMarkedRecreate) {
+        issues.push({
+          index: spec.name,
+          field: spec.field,
+          action: 'CREATE',
+          reason: spec.missingReason,
+          current: null,
+        });
+      }
+    }
   }
 
-  const emailIdx = byName.email_1;
-  if (!emailIdx || !emailIdx.unique || emailIdx.partialFilterExpression?.emailVerified !== true) {
-    issues.push({
-      index: 'email_1',
-      reason: emailIdx
-        ? 'Mismatched email_1 index lacks partialFilterExpression { emailVerified: true }'
-        : 'Missing email_1 partial unique index',
-      current: emailIdx || null,
-    });
-  }
+  // Detect any custom/unrelated indexes not defined by this schema so operators can review them
+  const unexpectedIndexes = indexes.filter(
+    (idx) => !EXPECTED_KNOWN_INDEX_NAMES.has(idx.name) && !managedIndexNames.has(idx.name)
+  );
 
-  const googleIdx = byName.googleId_1;
-  if (
-    !googleIdx ||
-    !googleIdx.unique ||
-    !hasPartialStringGtEmpty(googleIdx.partialFilterExpression, 'googleId')
-  ) {
-    issues.push({
-      index: 'googleId_1',
-      reason: googleIdx
-        ? 'Mismatched googleId_1 index lacks partialFilterExpression { googleId: { $type: "string", $gt: "" } }'
-        : 'Missing googleId_1 partial unique index',
-      current: googleIdx || null,
-    });
-  }
-
-  return { ok: issues.length === 0, issues, indexes };
+  return {
+    ok: issues.length === 0,
+    collectionMissing,
+    issues,
+    indexes,
+    unexpectedIndexes,
+  };
 }
 
 export const ProviderAccount = mongoose.model('ProviderAccount', providerAccountSchema);

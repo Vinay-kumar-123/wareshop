@@ -22,9 +22,34 @@ import mongoose from 'mongoose';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Ensure test environment before importing app modules
+// Ensure strict isolated test environment BEFORE importing app/env modules
+// Prevents dotenv in env.js from loading real credentials from backend/.env
 process.env.NODE_ENV = 'test';
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/wareshop_phase1_isolated_test';
 process.env.MONGODB_DB_NAME = 'wareshop_phase1_isolated_test';
+process.env.CORS_ORIGIN = 'http://localhost:5173,http://localhost:3000';
+process.env.ADMIN_EMAIL = 'security-owner@wareshop.in';
+process.env.ADMIN_PASSWORD = 'Str0ng#Phase1Password2026!';
+process.env.ADMIN_AUTO_ROTATE_PASSWORD = 'false';
+process.env.OTP_HMAC_SECRET = 'test-only-phase1-hmac-secret-32chars-min';
+process.env.RESEND_API_KEY = 're_test_phase1_mocked_key';
+process.env.RESEND_FROM_EMAIL = 'WARERENT Test <no-reply@test.wareshop.invalid>';
+process.env.RESEND_REPLY_TO = '';
+process.env.GOOGLE_CLIENT_ID = '';
+process.env.STORAGE_PROVIDER = 'local';
+process.env.CLOUDINARY_CLOUD_NAME = '';
+process.env.CLOUDINARY_API_KEY = '';
+process.env.CLOUDINARY_API_SECRET = '';
+
+// Block any accidental real MongoDB connections during in-memory security suite
+const realMongooseConnect = mongoose.connect.bind(mongoose);
+const realMongooseCreateConnection = mongoose.createConnection.bind(mongoose);
+mongoose.connect = async () => {
+  throw new Error('Blocked real MongoDB connection in isolated Phase 1 test suite');
+};
+mongoose.createConnection = () => {
+  throw new Error('Blocked real MongoDB createConnection in isolated Phase 1 test suite');
+};
 
 const { buildEnv, validateEnv, isStrongPassword } = await import('./src/config/env.js');
 const { isDatabaseReady } = await import('./src/config/db.js');
@@ -69,6 +94,28 @@ const server = http.createServer(app);
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
 const BASE_URL = `http://127.0.0.1:${port}`;
+
+// Fail-closed global fetch firewall: mock Resend deterministically, allow local ephemeral server only
+const realFetch = globalThis.fetch;
+const mockedResendRequests = [];
+globalThis.fetch = async (input, init) => {
+  const urlStr = String(input);
+  if (urlStr.startsWith(`${BASE_URL}/`) || urlStr === BASE_URL) {
+    return realFetch(input, init);
+  }
+  if (urlStr.includes('api.resend.com/emails')) {
+    const bodyJson = init?.body ? JSON.parse(String(init.body)) : {};
+    mockedResendRequests.push({
+      to: bodyJson.to,
+      subject: bodyJson.subject,
+    });
+    return new Response(
+      JSON.stringify({ id: `mock-resend-phase1-${mockedResendRequests.length}` }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+  throw new Error(`Blocked unexpected external HTTP request during Phase 1 tests: ${urlStr}`);
+};
 
 function httpRequest(reqPath, options = {}) {
   return new Promise((resolve, reject) => {
@@ -149,6 +196,8 @@ function resetAdminFixture() {
     sessionToken: null,
     sessionTokenHash: null,
     sessionExpiresAt: null,
+    failedLoginAttempts: 0,
+    lockoutUntil: null,
     lastLoginAt: null,
     passwordRotatedAt: new Date(),
     verifyPassword(pw) {
@@ -185,6 +234,37 @@ Admin.findOne = async (query = {}) => {
   return null;
 };
 
+function matchesAdminFilter(adm, filter = {}) {
+  for (const [k, cond] of Object.entries(filter)) {
+    if (k === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesAdminFilter(adm, sub))) return false;
+      continue;
+    }
+    const val = adm[k];
+    if (cond && typeof cond === 'object' && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
+      if ('$ne' in cond && (val === cond.$ne || (val == null && cond.$ne == null))) return false;
+      if ('$lte' in cond && (!(val instanceof Date) || val > cond.$lte)) return false;
+      if ('$gte' in cond && (!(typeof val === 'number') || val < cond.$gte)) return false;
+    } else if (String(val) !== String(cond)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Admin.findOneAndUpdate = async (filter = {}, update = {}) => {
+  const adm = Array.from(inMemoryAdmins.values()).find((doc) => matchesAdminFilter(doc, filter));
+  if (!adm) return null;
+  if (update.$set) Object.assign(adm, update.$set);
+  if (update.$inc) {
+    for (const [k, v] of Object.entries(update.$inc)) {
+      adm[k] = (adm[k] || 0) + v;
+    }
+  }
+  inMemoryAdmins.set(adm.email, adm);
+  return adm;
+};
+
 ActivityLog.create = async (entry) => {
   inMemoryActivityLogs.push(entry);
   return entry;
@@ -195,24 +275,38 @@ const verifiedPhone = '9876543299';
 const testProviderToken = 'b'.repeat(64);
 const testProviderTokenHash = crypto.createHash('sha256').update(testProviderToken).digest('hex');
 
-ProviderAccount.findOne = async (query = {}) => {
-  if (query.sessionTokenHash === testProviderTokenHash) {
-    return {
-      _id: new mongoose.Types.ObjectId(verifiedAccountId),
-      phone: verifiedPhone,
-      status: 'ACTIVE',
-      role: 'PROVIDER',
-      sessionTokenHash: testProviderTokenHash,
-      sessionExpiresAt: new Date(Date.now() + 3600_000),
-      async save() {
-        return this;
-      },
-    };
-  }
-  if (String(query._id) === verifiedAccountId && query.phone === verifiedPhone) {
-    return { _id: new mongoose.Types.ObjectId(verifiedAccountId), phone: verifiedPhone, status: 'ACTIVE' };
-  }
-  return null;
+ProviderAccount.findOne = (query = {}) => {
+  const resolveDoc = () => {
+    if (query.sessionTokenHash === testProviderTokenHash) {
+      return {
+        _id: new mongoose.Types.ObjectId(verifiedAccountId),
+        phone: verifiedPhone,
+        status: 'ACTIVE',
+        role: 'PROVIDER',
+        sessionTokenHash: testProviderTokenHash,
+        sessionExpiresAt: new Date(Date.now() + 3600_000),
+        async save() {
+          return this;
+        },
+      };
+    }
+    if (String(query._id) === verifiedAccountId && query.phone === verifiedPhone) {
+      return { _id: new mongoose.Types.ObjectId(verifiedAccountId), phone: verifiedPhone, status: 'ACTIVE' };
+    }
+    return null;
+  };
+  const chain = {
+    select() {
+      return chain;
+    },
+    lean() {
+      return Promise.resolve(resolveDoc());
+    },
+    then(onFulfilled, onRejected) {
+      return Promise.resolve(resolveDoc()).then(onFulfilled, onRejected);
+    },
+  };
+  return chain;
 };
 
 ProviderAccount.find = () => ({
@@ -1111,7 +1205,138 @@ await test('6.1 Frontend providerService and public pages never import or fall b
   }
 });
 
+await test('1.10 Isolated test environment blocks real DB connections, real Resend calls, and unexpected external HTTP', async () => {
+  const { env: activeEnv } = await import('./src/config/env.js');
+  assert(
+    activeEnv.mongodbUri === 'mongodb://127.0.0.1:27017/wareshop_phase1_isolated_test',
+    'Expected isolated test MONGODB_URI instead of backend/.env'
+  );
+  assert(
+    activeEnv.resend.apiKey === 're_test_phase1_mocked_key',
+    'Expected mocked Resend API key instead of backend/.env credentials'
+  );
+
+  let blockedExternalHttp = false;
+  try {
+    await fetch('https://example.invalid/unexpected-outbound');
+  } catch (err) {
+    blockedExternalHttp = /Blocked unexpected external HTTP request/i.test(err.message);
+  }
+  assert(blockedExternalHttp, 'Expected fetch firewall to block unexpected outbound HTTP requests');
+
+  let blockedMongoConnect = false;
+  try {
+    await mongoose.connect('mongodb://127.0.0.1:27017/should_not_connect');
+  } catch (err) {
+    blockedMongoConnect = /Blocked real MongoDB connection/i.test(err.message);
+  }
+  assert(blockedMongoConnect, 'Expected mongoose.connect guard to block real DB connections');
+});
+
+await test('7.1 Fail-closed Admin RBAC restricts privileged operational and audit routes by role', async () => {
+  const mkAdminToken = (email, role) => {
+    const token = crypto.randomBytes(32).toString('hex');
+    inMemoryAdmins.set(email, {
+      _id: new mongoose.Types.ObjectId(),
+      email,
+      passwordHash: adminHash,
+      salt: adminSalt,
+      role,
+      sessionTokenHash: Admin.hashSessionToken(token),
+      sessionExpiresAt: new Date(Date.now() + 3600_000),
+      failedLoginAttempts: 0,
+      lockoutUntil: null,
+      verifyPassword(pw) {
+        return Admin.schema.methods.verifyPassword.call(this, pw);
+      },
+      async save() {
+        inMemoryAdmins.set(this.email, this);
+        return this;
+      },
+    });
+    return token;
+  };
+
+  const fakeId = '507f1f77bcf86cd799439099';
+  const supportToken = mkAdminToken('support@wareshop.in', 'SUPPORT_AGENT');
+  const contentToken = mkAdminToken('content@wareshop.in', 'CONTENT_MANAGER');
+  const opsToken = mkAdminToken('ops@wareshop.in', 'OPERATIONS_MANAGER');
+  const emptyRoleToken = mkAdminToken('broken@wareshop.in', '');
+
+  try {
+    // SUPPORT_AGENT cannot approve, suspend, read audit logs, or inspect provider accounts
+    assert((await httpRequest(`/api/v1/admin/applications/${fakeId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${supportToken}` } })).status === 403, 'SUPPORT_AGENT must get 403 on approve');
+    assert((await httpRequest(`/api/v1/admin/providers/${fakeId}/suspend`, { method: 'POST', headers: { Authorization: `Bearer ${supportToken}` } })).status === 403, 'SUPPORT_AGENT must get 403 on suspend');
+    assert((await httpRequest('/api/v1/admin/activity-logs', { headers: { Authorization: `Bearer ${supportToken}` } })).status === 403, 'SUPPORT_AGENT must get 403 on audit logs');
+    assert((await httpRequest('/api/v1/admin/provider-accounts', { headers: { Authorization: `Bearer ${supportToken}` } })).status === 403, 'SUPPORT_AGENT must get 403 on provider-accounts');
+    assert((await httpRequest('/api/v1/categories/admin', { method: 'POST', headers: { Authorization: `Bearer ${supportToken}` }, body: { name: 'Blocked' } })).status === 403, 'SUPPORT_AGENT must get 403 on category create');
+
+    // CONTENT_MANAGER cannot perform provider operational mutations or read audit logs
+    assert((await httpRequest(`/api/v1/admin/applications/${fakeId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${contentToken}` } })).status === 403, 'CONTENT_MANAGER must get 403 on approve');
+    assert((await httpRequest(`/api/v1/admin/providers/${fakeId}/publish`, { method: 'POST', headers: { Authorization: `Bearer ${contentToken}` } })).status === 403, 'CONTENT_MANAGER must get 403 on publish');
+    assert((await httpRequest('/api/v1/admin/activity-logs', { headers: { Authorization: `Bearer ${contentToken}` } })).status === 403, 'CONTENT_MANAGER must get 403 on audit logs');
+    assert((await httpRequest('/api/v1/categories/admin/all', { headers: { Authorization: `Bearer ${contentToken}` } })).status !== 403, 'CONTENT_MANAGER must be permitted on category admin read');
+
+    // OPERATIONS_MANAGER cannot read audit logs or create categories directly, but passes operational RBAC
+    assert((await httpRequest('/api/v1/admin/activity-logs', { headers: { Authorization: `Bearer ${opsToken}` } })).status === 403, 'OPERATIONS_MANAGER must get 403 on audit logs');
+    assert((await httpRequest('/api/v1/categories/admin', { method: 'POST', headers: { Authorization: `Bearer ${opsToken}` }, body: { name: 'Blocked' } })).status === 403, 'OPERATIONS_MANAGER must get 403 on category create');
+    assert((await httpRequest(`/api/v1/admin/applications/${fakeId}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${opsToken}` } })).status !== 403, 'OPERATIONS_MANAGER must pass RBAC on approve');
+
+    // Empty/missing role always fails closed (403)
+    assert((await httpRequest('/api/v1/admin/dashboard', { headers: { Authorization: `Bearer ${emptyRoleToken}` } })).status === 403, 'Missing/empty admin role must fail closed with 403');
+  } finally {
+    inMemoryAdmins.delete('support@wareshop.in');
+    inMemoryAdmins.delete('content@wareshop.in');
+    inMemoryAdmins.delete('ops@wareshop.in');
+    inMemoryAdmins.delete('broken@wareshop.in');
+  }
+});
+
+await test('7.2 Concurrent failed admin logins atomically count failures, enforce lockout, and reset after expiry', async () => {
+  const adm = resetAdminFixture();
+
+  // Fire 5 concurrent wrong-password login requests in parallel
+  const burst = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) =>
+      httpRequest('/api/v1/admin/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': `198.51.100.${50 + idx}` },
+        body: { email: testAdminEmail, password: 'WrongConcurrentPassword#1' },
+      })
+    )
+  );
+  assert(
+    burst.every((r) => r.status === 401),
+    `Expected all 5 initial wrong attempts to return 401, got ${burst.map((r) => r.status).join(',')}`
+  );
+  assert(adm.failedLoginAttempts === 5, `Expected atomic failedLoginAttempts === 5, got ${adm.failedLoginAttempts}`);
+  assert(adm.lockoutUntil && adm.lockoutUntil > new Date(), 'Expected lockoutUntil to be set after 5 concurrent failures');
+
+  // Subsequent attempt even with VALID password must return 429 while locked
+  const lockedValidRes = await httpRequest('/api/v1/admin/auth/login', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '198.51.100.60' },
+    body: { email: testAdminEmail, password: testAdminPassword },
+  });
+  assert(lockedValidRes.status === 429, `Expected 429 during active lockout, got ${lockedValidRes.status}`);
+
+  // Once lockout expires, a single wrong attempt resets counter from 5->1 without immediate re-lockout
+  adm.lockoutUntil = new Date(Date.now() - 5_000);
+  const afterExpiryWrong = await httpRequest('/api/v1/admin/auth/login', {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '198.51.100.61' },
+    body: { email: testAdminEmail, password: 'WrongAfterExpiry#1' },
+  });
+  assert(afterExpiryWrong.status === 401, `Expected 401 on wrong attempt after lockout expiry, got ${afterExpiryWrong.status}`);
+  assert(adm.failedLoginAttempts === 1 && adm.lockoutUntil === null, 'Expected failedLoginAttempts reset to 1 and lockoutUntil cleared after expiry');
+
+  resetAdminFixture();
+});
+
 await new Promise((resolve) => server.close(resolve));
+globalThis.fetch = realFetch;
+mongoose.connect = realMongooseConnect;
+mongoose.createConnection = realMongooseCreateConnection;
 
 console.log('\n================================================================');
 console.log(` SUMMARY: ${passed} passed, ${failed} failed (Total: ${passed + failed})`);

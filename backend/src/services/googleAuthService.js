@@ -217,9 +217,10 @@ export const googleAuthService = {
     // hosted domain (hd) matches the email domain. Other verified emails may have changed owners.
     const emailDomain = email.split('@')[1] || '';
     const hostedDomain = typeof payload.hd === 'string' ? payload.hd.trim().toLowerCase() : '';
-    const emailAuthoritative =
+    const emailAuthoritative = Boolean(
       GOOGLE_AUTHORITATIVE_DOMAINS.has(emailDomain) ||
-      (Boolean(hostedDomain) && hostedDomain === emailDomain);
+        (Boolean(hostedDomain) && hostedDomain === emailDomain)
+    );
 
     return {
       googleId,

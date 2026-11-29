@@ -28,7 +28,16 @@ function toPublicListingDto(doc) {
     website: doc.website || '',
     shopImage: doc.shopImage?.url ? { url: doc.shopImage.url } : null,
     gallery: Array.isArray(doc.gallery)
-      ? doc.gallery.filter((g) => g?.url).map((g) => ({ url: g.url }))
+      ? doc.gallery
+          .map((g) =>
+            typeof g === 'string'
+              ? g.trim()
+              : typeof g?.url === 'string'
+              ? g.url.trim()
+              : ''
+          )
+          .filter(Boolean)
+          .map((url) => ({ url }))
       : [],
     consentToDisplayPhone: doc.consentToDisplayPhone !== false,
     isDemo: Boolean(doc.isDemo),

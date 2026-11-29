@@ -110,9 +110,10 @@ export const authService = {
       throw error;
     }
 
+    const now = new Date();
     const admin = await Admin.findOne({ email: cleanEmail });
 
-    if (admin && admin.lockoutUntil && admin.lockoutUntil > new Date()) {
+    if (admin && admin.lockoutUntil && admin.lockoutUntil > now) {
       const error = new Error(
         'Account temporarily locked due to repeated failed login attempts. Please try again later.'
       );
@@ -122,12 +123,34 @@ export const authService = {
 
     if (!admin || !admin.verifyPassword(password)) {
       if (admin) {
-        const nextAttempts = (admin.failedLoginAttempts || 0) + 1;
-        admin.failedLoginAttempts = nextAttempts;
-        if (nextAttempts >= MAX_FAILED_ATTEMPTS) {
-          admin.lockoutUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+        // Atomically reset any expired prior lockout before incrementing attempt counter
+        await Admin.findOneAndUpdate(
+          { _id: admin._id, lockoutUntil: { $ne: null, $lte: now } },
+          { $set: { failedLoginAttempts: 0, lockoutUntil: null } },
+          { new: true }
+        );
+
+        const incremented = await Admin.findOneAndUpdate(
+          {
+            _id: admin._id,
+            $or: [{ lockoutUntil: null }, { lockoutUntil: { $lte: now } }],
+          },
+          { $inc: { failedLoginAttempts: 1 } },
+          { new: true }
+        );
+
+        if (incremented && (incremented.failedLoginAttempts || 0) >= MAX_FAILED_ATTEMPTS) {
+          const lockoutUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+          await Admin.findOneAndUpdate(
+            {
+              _id: admin._id,
+              failedLoginAttempts: { $gte: MAX_FAILED_ATTEMPTS },
+              $or: [{ lockoutUntil: null }, { lockoutUntil: { $lte: now } }],
+            },
+            { $set: { lockoutUntil } },
+            { new: true }
+          );
         }
-        await admin.save();
       }
 
       await logAdminActivity({
@@ -147,25 +170,43 @@ export const authService = {
     const sessionDurationHours = 12;
     const sessionExpiresAt = new Date(Date.now() + sessionDurationHours * 60 * 60 * 1000);
 
-    admin.sessionToken = null;
-    admin.sessionTokenHash = sessionTokenHash;
-    admin.sessionExpiresAt = sessionExpiresAt;
-    admin.failedLoginAttempts = 0;
-    admin.lockoutUntil = null;
-    admin.lastLoginAt = new Date();
-    await admin.save();
+    const updatedAdmin = await Admin.findOneAndUpdate(
+      {
+        _id: admin._id,
+        $or: [{ lockoutUntil: null }, { lockoutUntil: { $lte: now } }],
+      },
+      {
+        $set: {
+          sessionToken: null,
+          sessionTokenHash,
+          sessionExpiresAt,
+          failedLoginAttempts: 0,
+          lockoutUntil: null,
+          lastLoginAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedAdmin) {
+      const error = new Error(
+        'Account temporarily locked due to repeated failed login attempts. Please try again later.'
+      );
+      error.statusCode = 429;
+      throw error;
+    }
 
     await logAdminActivity({
       adminEmail: cleanEmail,
       action: 'LOGIN',
       targetType: 'AUTH',
-      targetId: String(admin._id),
-      details: { role: admin.role, expiresAt: sessionExpiresAt },
+      targetId: String(updatedAdmin._id),
+      details: { role: updatedAdmin.role, expiresAt: sessionExpiresAt },
       req,
     });
 
     return {
-      admin,
+      admin: updatedAdmin,
       sessionToken,
       sessionExpiresAt,
       durationHours: sessionDurationHours,
