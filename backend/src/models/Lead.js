@@ -1,5 +1,13 @@
 import mongoose from 'mongoose';
 
+const priceRangeSchema = new mongoose.Schema(
+  {
+    min: { type: Number, required: true, min: 0 },
+    max: { type: Number, required: true, min: 0 },
+  },
+  { _id: false }
+);
+
 const leadSchema = new mongoose.Schema(
   {
     referenceId: {
@@ -130,6 +138,10 @@ const leadSchema = new mongoose.Schema(
       trim: true,
       maxlength: 250,
       default: '',
+    },
+    priceRange: {
+      type: priceRangeSchema,
+      default: null,
     },
     shopImage: {
       url: { type: String, default: '' },

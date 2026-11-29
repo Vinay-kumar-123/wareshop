@@ -6,6 +6,7 @@ import EmptyState from '../../components/common/EmptyState.jsx';
 import ProviderCard from '../../components/marketplace/ProviderCard.jsx';
 import providerService from '../../services/providerService.js';
 import { getCategoryVisual } from '../../assets/categories/index.js';
+import { formatPriceRange, hasValidPriceRange } from '../../utils/pricing.js';
 import {
   MapPin,
   AlertCircle,
@@ -356,6 +357,27 @@ export default function ProviderProfilePage() {
                     </span>
                     <span className="font-bold text-[#F36B21] mt-0.5 block">Direct Owner Call</span>
                   </div>
+                </div>
+
+                {/* Price Range Summary Block */}
+                <div
+                  className={`mt-4 p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+                    hasValidPriceRange(provider.priceRange)
+                      ? 'bg-[#FFF5EF]/60 border-[#FFE6D5]'
+                      : 'bg-[#F7F8FA] border-slate-200'
+                  }`}
+                >
+                  <div>
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
+                      Price Range
+                    </span>
+                    <p className="text-lg sm:text-xl font-extrabold text-[#171717] mt-0.5">
+                      {formatPriceRange(provider.priceRange)}
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-600 sm:text-right">
+                    Indicative pricing. Contact the provider for an exact quote.
+                  </p>
                 </div>
 
                 {/* Mobile Immediate Call Owner CTA Box (visible on mobile/tablet right below property title) */}

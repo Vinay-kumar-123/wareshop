@@ -14,6 +14,7 @@ import {
   mapProviderAccountSaveError,
 } from '../services/providerPhoneService.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
+import { serializePriceRange } from '../utils/pricing.js';
 import leadController from './leadController.js';
 import { formatProviderAccountDto } from './providerAuthController.js';
 
@@ -72,6 +73,11 @@ function formatPortalItem(appDoc, linkedProvider, customReq) {
     state: linkedProvider?.state ?? appDoc.state ?? '',
     pinCode: linkedProvider?.pinCode ?? appDoc.pinCode ?? '',
     website: linkedProvider?.website ?? appDoc.website ?? '',
+    priceRange: serializePriceRange(
+      linkedProvider !== undefined && linkedProvider !== null
+        ? linkedProvider.priceRange
+        : appDoc.priceRange
+    ),
     shopImage: linkedProvider?.shopImage?.url
       ? { url: linkedProvider.shopImage.url }
       : appDoc.shopImage?.url
@@ -256,6 +262,7 @@ export const providerPortalController = {
           state: linkedProvider.state,
           pinCode: linkedProvider.pinCode,
           website: linkedProvider.website,
+          priceRange: serializePriceRange(linkedProvider.priceRange),
           shopImage: linkedProvider.shopImage,
           consentToDisplayPhone: linkedProvider.consentToDisplayPhone,
           status: linkedProvider.status,
@@ -408,6 +415,9 @@ export const providerPortalController = {
         application.state = dto.state || '';
         application.pinCode = dto.pinCode || '';
         application.website = dto.website || '';
+        if (dto.hasPriceRangeUpdate) {
+          application.priceRange = dto.priceRange ?? null;
+        }
         application.consentToDisplayPhone = dto.consentToDisplayPhone !== false;
         if (uploadedImage) {
           application.shopImage = uploadedImage;
@@ -435,6 +445,9 @@ export const providerPortalController = {
         linkedProvider.state = dto.state || '';
         linkedProvider.pinCode = dto.pinCode || '';
         linkedProvider.website = dto.website || '';
+        if (dto.hasPriceRangeUpdate) {
+          linkedProvider.priceRange = dto.priceRange ?? null;
+        }
         linkedProvider.consentToDisplayPhone = dto.consentToDisplayPhone !== false;
         if (uploadedImage) {
           linkedProvider.shopImage = uploadedImage;

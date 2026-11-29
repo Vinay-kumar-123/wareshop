@@ -1,6 +1,7 @@
 import { errorResponse } from '../utils/apiResponse.js';
 import { sanitizeString } from '../utils/referenceId.js';
 import { normalizeIndianPhone } from '../utils/validation.js';
+import { validateAndNormalizePriceRange } from '../utils/pricing.js';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^[6-9]\d{9}$/;
@@ -56,6 +57,7 @@ export const PARTNER_ALLOWED_FIELDS = new Set([
   'state',
   'pinCode',
   'website',
+  'priceRange',
   'businessDescription',
   'description',
   'consentToContact',
@@ -120,6 +122,7 @@ export function buildPartnerLeadDto(raw = {}, authenticatedPhone = '') {
   const location = typeof raw.location === 'string' ? sanitizeString(raw.location).slice(0, 120) : '';
   const consentToDisplayPhone =
     raw.consentToDisplayPhone === false || raw.consentToDisplayPhone === 'false' ? false : true;
+  const priceResult = validateAndNormalizePriceRange(raw);
 
   return {
     businessName,
@@ -137,6 +140,7 @@ export function buildPartnerLeadDto(raw = {}, authenticatedPhone = '') {
     state,
     pinCode,
     website,
+    priceRange: priceResult.ok ? priceResult.value : null,
     businessDescription,
     consentToContact: true,
     consentToDisplayPhone,
@@ -301,6 +305,14 @@ export const validatePartner = (req, res, next) => {
     });
   }
 
+  const priceResult = validateAndNormalizePriceRange(raw);
+  if (!priceResult.ok) {
+    errors.push({
+      field: priceResult.field || 'priceRange',
+      message: priceResult.message,
+    });
+  }
+
   if (errors.length > 0) {
     return errorResponse(
       res,
@@ -335,6 +347,8 @@ export const validatePartner = (req, res, next) => {
     state,
     pinCode,
     website,
+    priceRange: priceResult.value,
+    hasPriceRangeUpdate: priceResult.supplied,
     businessDescription,
     consentToContact: true,
     consentToDisplayPhone,

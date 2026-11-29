@@ -16,6 +16,10 @@ import {
 } from '../services/listingLifecycleService.js';
 import { escapeRegex } from '../middleware/security.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
+import {
+  validateAndNormalizePriceRange,
+  serializePriceRange,
+} from '../utils/pricing.js';
 import { logAdminActivity } from '../services/activityLogger.js';
 
 async function generateUniqueProviderSlug(businessName) {
@@ -411,6 +415,7 @@ export const adminProviderController = {
                 ? application.serviceAreas
                 : [application.city],
             website: application.website || '',
+            priceRange: serializePriceRange(application.priceRange),
             shopImage: application.shopImage || {},
             sourceApplicationId: application._id,
             sourceReferenceId: application.referenceId,
@@ -461,6 +466,7 @@ export const adminProviderController = {
         provider.address = application.address || provider.address;
         provider.pinCode = application.pinCode || provider.pinCode;
         provider.website = application.website || provider.website;
+        provider.priceRange = serializePriceRange(application.priceRange);
         provider.consentToDisplayPhone = application.consentToDisplayPhone !== false;
         if (application.shopImage?.url) {
           provider.shopImage = application.shopImage;
@@ -748,6 +754,7 @@ export const adminProviderController = {
         'pinCode',
         'serviceAreas',
         'website',
+        'priceRange',
         'status',
         'verificationStatus',
         'publicationStatus',
@@ -910,6 +917,15 @@ export const adminProviderController = {
         }
         provider.website = cleanWeb;
       }
+      if (body.priceRange !== undefined) {
+        const priceRes = validateAndNormalizePriceRange({ priceRange: body.priceRange });
+        if (!priceRes.ok) {
+          return errorResponse(res, priceRes.message, 400, [
+            { field: priceRes.field || 'priceRange', message: priceRes.message },
+          ]);
+        }
+        provider.priceRange = priceRes.value;
+      }
       if (body.publicationConsent !== undefined) {
         provider.publicationConsent = Boolean(body.publicationConsent);
       }
@@ -997,6 +1013,7 @@ export const adminProviderController = {
               categorySlug: provider.categorySlug,
               city: provider.city,
               status: provider.status,
+              ...(body.priceRange !== undefined ? { priceRange: provider.priceRange ?? null } : {}),
             },
           }
         ).catch(() => {});
