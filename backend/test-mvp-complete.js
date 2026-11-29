@@ -3453,6 +3453,440 @@ await test('G.4 Public listing gallery supports string URLs and {url} objects; r
   collections.providers.delete(String(objId));
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SUITE H: Business Listing Price Range (Validation, Lifecycle, Edit & Compat)
+// ─────────────────────────────────────────────────────────────────────────────
+await test('H.1 Price range utility and API validation accept valid amounts and reject all malformed inputs cleanly', async () => {
+  const { validateAndNormalizePriceRange, serializePriceRange, MAX_PRICE_AMOUNT } = await import(
+    './src/utils/pricing.js'
+  );
+
+  // Valid cases (including zero and decimals)
+  assert(
+    JSON.stringify(validateAndNormalizePriceRange({ priceRange: { min: 5000, max: 25000 } }).value) ===
+      '{"min":5000,"max":25000}',
+    'Expected valid range {5000, 25000}'
+  );
+  assert(
+    JSON.stringify(validateAndNormalizePriceRange({ priceRange: { min: 10000, max: 10000 } }).value) ===
+      '{"min":10000,"max":10000}',
+    'Expected equal range {10000, 10000}'
+  );
+  assert(
+    JSON.stringify(validateAndNormalizePriceRange({ priceRange: { min: 0, max: 0 } }).value) ===
+      '{"min":0,"max":0}',
+    'Expected explicit zero range {0, 0}'
+  );
+  assert(
+    JSON.stringify(validateAndNormalizePriceRange({ 'priceRange[min]': '0.50', 'priceRange[max]': '2500.75' }).value) ===
+      '{"min":0.5,"max":2500.75}',
+    'Expected valid decimal FormData bracket range'
+  );
+  const omitted = validateAndNormalizePriceRange({});
+  assert(omitted.ok && !omitted.supplied && omitted.value === null, 'Omitted priceRange must flag supplied=false');
+  const clearedForm = validateAndNormalizePriceRange({ 'priceRange[min]': '', 'priceRange[max]': '  ' });
+  assert(clearedForm.ok && clearedForm.supplied && clearedForm.cleared && clearedForm.value === null, 'Empty bracket strings must flag cleared=true');
+  assert(serializePriceRange({ min: 0, max: 500 })?.min === 0, 'serializePriceRange must preserve explicit zero min');
+  assert(serializePriceRange(undefined) === null && serializePriceRange({ min: 500 }) === null, 'Missing/partial priceRange must serialize to null');
+
+  // Invalid inputs (must reject cleanly without rounding or treating empty/null as 0)
+  const invalidPayloads = [
+    { priceRange: { min: 25000, max: 5000 } },
+    { priceRange: { min: -1, max: 5000 } },
+    { priceRange: { min: 0, max: -5 } },
+    { priceRange: { min: '-10', max: '100' } },
+    { priceRange: { min: '-0', max: '100' } },
+    { priceRange: { min: 5000 } },
+    { priceRange: { max: 25000 } },
+    { 'priceRange[min]': '0', 'priceRange[max]': '' },
+    { 'priceRange[min]': '', 'priceRange[max]': '5000' },
+    { priceRange: { min: 'abc', max: '200' } },
+    { priceRange: { min: NaN, max: 500 } },
+    { priceRange: { min: 0, max: Infinity } },
+    { priceRange: { min: 'Infinity', max: '1000' } },
+    { priceRange: { min: true, max: 500 } },
+    { priceRange: { min: 100, max: false } },
+    { priceRange: [5000, 25000] },
+    { priceRange: true },
+    { priceRange: '5000-25000' },
+    { priceRange: { min: 100.123, max: 500 } },
+    { priceRange: { min: '100', max: '500.999' } },
+    { priceRange: { min: '1e5', max: '200000' } },
+    { priceRange: { min: 0, max: MAX_PRICE_AMOUNT + 1 } },
+    { priceRange: { min: 500, max: 1000, currency: 'USD' } },
+    { 'priceRange[min]': '100', 'priceRange[max]': '200', 'priceRange[currency]': 'INR' },
+  ];
+  for (const bad of invalidPayloads) {
+    const res = validateAndNormalizePriceRange(bad);
+    assert(res.ok === false, `Expected validation rejection for payload ${JSON.stringify(bad)}`);
+  }
+
+  // HTTP endpoint rejection (POST /leads/partner & PUT /admin/providers/:id)
+  const pToken = crypto.randomBytes(32).toString('hex');
+  const testAcc = await ProviderAccount.create({
+    email: 'pricing.val@warerent.in',
+    emailVerified: true,
+    phone: '9855001122',
+    status: 'ACTIVE',
+    sessionTokenHash: ProviderAccount.hashSessionToken(pToken),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+
+  try {
+    const badHttp = await httpRequest('/api/v1/leads/partner', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pToken}` },
+      body: {
+        businessName: 'Invalid Price Hub',
+        contactPerson: 'Arjun Patel',
+        category: 'Warehouse',
+        businessDescription: 'Testing backend rejection for min greater than max pricing.',
+        servicesOffered: ['Storage'],
+        city: 'Mumbai',
+        phone: '9855001122',
+        priceRange: { min: 50000, max: 10000 },
+      },
+    });
+    assert(badHttp.status === 400, `Expected 400 for min > max on POST /leads/partner, got ${badHttp.status}`);
+
+    const partialHttp = await httpRequest('/api/v1/provider-portal/listings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pToken}` },
+      body: {
+        businessName: 'Partial Price Hub',
+        contactPerson: 'Arjun Patel',
+        category: 'Warehouse',
+        businessDescription: 'Testing backend rejection when only one price field is supplied.',
+        servicesOffered: ['Storage'],
+        city: 'Mumbai',
+        phone: '9855001122',
+        priceRange: { min: 0 },
+      },
+    });
+    assert(partialHttp.status === 400, `Expected 400 for partial priceRange {min:0}, got ${partialHttp.status}`);
+  } finally {
+    collections.providerAccounts.delete(String(testAcc._id));
+  }
+});
+
+await test('H.2 Listing lifecycle preserves priceRange from submit through approval, publish, provider edit, clear, and IDOR/suspension guards', async () => {
+  const ownerToken = crypto.randomBytes(32).toString('hex');
+  const otherToken = crypto.randomBytes(32).toString('hex');
+  const ownerAcc = await ProviderAccount.create({
+    email: 'price.owner@warerent.in',
+    emailVerified: true,
+    phone: '9855112233',
+    status: 'ACTIVE',
+    sessionTokenHash: ProviderAccount.hashSessionToken(ownerToken),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+  const otherAcc = await ProviderAccount.create({
+    email: 'price.other@warerent.in',
+    emailVerified: true,
+    phone: '9855112244',
+    status: 'ACTIVE',
+    sessionTokenHash: ProviderAccount.hashSessionToken(otherToken),
+    sessionExpiresAt: new Date(Date.now() + 3600_000),
+  });
+
+  try {
+    // 1. Submit via FormData bracket fields with zero starting price
+    const mpCreate = buildMultipartRequest({
+      businessName: 'Priced Industrial Hub',
+      contactPerson: 'Rakesh Khanna',
+      category: 'Warehouse',
+      businessDescription: 'Commercial storage hub with transparent INR starting and maximum pricing.',
+      servicesOffered: 'Pallet Storage, Loading Dock',
+      serviceAreas: 'Bhiwandi',
+      city: 'Thane',
+      state: 'Maharashtra',
+      address: 'Plot 14, Logistics Zone',
+      pinCode: '421302',
+      phone: '9855112233',
+      'priceRange[min]': '5000',
+      'priceRange[max]': '25000.50',
+      consentToContact: 'true',
+      consentToDisplayPhone: 'true',
+    });
+    const subRes = await httpRequest('/api/v1/provider-portal/listings', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        'Content-Type': mpCreate.contentType,
+      },
+      rawBuffer: mpCreate.buffer,
+    });
+    assert(subRes.status === 201, `Expected 201 on priced listing creation, got ${subRes.status}`);
+    assert(
+      subRes.body?.data?.priceRange?.min === 5000 && subRes.body?.data?.priceRange?.max === 25000.5,
+      `Expected persisted priceRange in 201 response, got ${JSON.stringify(subRes.body?.data?.priceRange)}`
+    );
+    const appId = subRes.body.data.applicationId;
+
+    // 2. Unapproved listing MUST NOT appear in public marketplace search yet
+    const prePubSearch = await httpRequest('/api/v1/providers?search=Priced+Industrial+Hub');
+    assert(
+      prePubSearch.body?.data?.providers?.length === 0,
+      'Unapproved priced listing must not appear on public search before admin approval/publish'
+    );
+
+    // 3. Portal detail & Admin application detail include priceRange
+    const portalDetail = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert(portalDetail.body?.data?.priceRange?.min === 5000, 'Portal detail must include priceRange');
+    const adminAppDetail = await httpRequest(`/api/v1/admin/applications/${appId}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert(adminAppDetail.body?.data?.application?.priceRange?.max === 25000.5, 'Admin app detail must include priceRange');
+
+    // 4. Approve -> Publish preserves priceRange onto Provider and exposes publicly
+    const appRes = await httpRequest(`/api/v1/admin/applications/${appId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    assert(appRes.status === 200, `Expected 200 on approval, got ${appRes.status}`);
+    const providerId = appRes.body?.data?.provider?._id;
+    const providerSlug = appRes.body?.data?.provider?.slug;
+    assert(
+      appRes.body?.data?.provider?.priceRange?.min === 5000 &&
+        appRes.body?.data?.provider?.priceRange?.max === 25000.5,
+      'Approval must preserve priceRange on Provider document'
+    );
+
+    const pubRes = await httpRequest(`/api/v1/admin/providers/${providerId}/publish`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert(pubRes.status === 200, `Expected 200 on publish, got ${pubRes.status}`);
+
+    const pubDetail = await httpRequest(`/api/v1/providers/${providerSlug}`);
+    assert(
+      pubDetail.status === 200 &&
+        pubDetail.body?.data?.priceRange?.min === 5000 &&
+        pubDetail.body?.data?.priceRange?.max === 25000.5,
+      'Public listing API must expose approved priceRange'
+    );
+
+    // 5. IDOR: other provider cannot modify owner's priceRange
+    const idorRes = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${otherToken}` },
+      body: {
+        businessName: 'Hijacked Price Hub',
+        contactPerson: 'Attacker',
+        category: 'Warehouse',
+        businessDescription: 'Attempting to hijack another provider listing price range.',
+        servicesOffered: ['Storage'],
+        city: 'Thane',
+        phone: '9855112244',
+        priceRange: { min: 1, max: 2 },
+      },
+    });
+    assert(idorRes.status === 403, `Expected 403 IDOR block on pricing update, got ${idorRes.status}`);
+
+    // 6. Provider updates unrelated field WITHOUT sending priceRange -> preserves existing pricing
+    const unrelatedEdit = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      body: {
+        businessName: 'Priced Industrial Hub Phase 2',
+        contactPerson: 'Rakesh Khanna',
+        category: 'Warehouse',
+        businessDescription: 'Updated warehouse description without touching priceRange fields.',
+        servicesOffered: ['Pallet Storage', 'Loading Dock'],
+        city: 'Thane',
+        phone: '9855112233',
+      },
+    });
+    assert(unrelatedEdit.status === 200, `Expected 200 on unrelated edit, got ${unrelatedEdit.status}`);
+    assert(
+      unrelatedEdit.body?.data?.priceRange?.min === 5000 &&
+        unrelatedEdit.body?.data?.priceRange?.max === 25000.5 &&
+        unrelatedEdit.body?.data?.status === 'SUBMITTED',
+      'Omitted priceRange during unrelated edit must preserve existing priceRange and re-enter SUBMITTED review'
+    );
+
+    // Edited listing must disappear from public search until re-approved & re-published
+    const afterEditPub = await httpRequest(`/api/v1/providers/${providerSlug}`);
+    assert(afterEditPub.status === 404, 'Edited listing with unapproved changes must not remain public');
+
+    // 7. Re-approve and clear pricing via empty FormData bracket strings
+    await httpRequest(`/api/v1/admin/applications/${appId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    const mpClear = buildMultipartRequest({
+      businessName: 'Priced Industrial Hub Cleared',
+      contactPerson: 'Rakesh Khanna',
+      category: 'Warehouse',
+      businessDescription: 'Explicitly clearing optional pricing fields back to Contact for pricing.',
+      servicesOffered: 'Pallet Storage',
+      city: 'Thane',
+      phone: '9855112233',
+      'priceRange[min]': '',
+      'priceRange[max]': '',
+      consentToContact: 'true',
+    });
+    const clearRes = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        'Content-Type': mpClear.contentType,
+      },
+      rawBuffer: mpClear.buffer,
+    });
+    assert(clearRes.status === 200, `Expected 200 on clearing priceRange, got ${clearRes.status}`);
+    assert(clearRes.body?.data?.priceRange === null, 'Clearing both price fields must store null, never {min:0,max:0}');
+
+    // 8. Re-approve application, then admin sets { min: 0, max: 10000 } and publishes
+    const reApprove = await httpRequest(`/api/v1/admin/applications/${appId}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    assert(reApprove.status === 200, `Expected 200 on re-approve before publish, got ${reApprove.status}`);
+    const zeroSetRes = await httpRequest(`/api/v1/admin/providers/${providerId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { priceRange: { min: 0, max: 10000 } },
+    });
+    assert(
+      zeroSetRes.status === 200 &&
+        zeroSetRes.body?.data?.priceRange?.min === 0 &&
+        zeroSetRes.body?.data?.priceRange?.max === 10000,
+      'Admin update must accept valid zero-min range {0, 10000}'
+    );
+    const rePubRes = await httpRequest(`/api/v1/admin/providers/${providerId}/publish`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert(rePubRes.status === 200, `Expected 200 on re-publish, got ${rePubRes.status}`);
+    const zeroPubDetail = await httpRequest(`/api/v1/providers/${providerSlug}`);
+    assert(
+      zeroPubDetail.status === 200 &&
+        zeroPubDetail.body?.data?.priceRange?.min === 0 &&
+        zeroPubDetail.body?.data?.priceRange?.max === 10000,
+      'Public listing must preserve explicit zero starting price'
+    );
+
+    // Admin unrelated update preserves priceRange; invalid admin priceRange fails with 400
+    const adminUnrelated = await httpRequest(`/api/v1/admin/providers/${providerId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { city: 'Navi Mumbai' },
+    });
+    assert(adminUnrelated.body?.data?.priceRange?.max === 10000, 'Admin unrelated edit must preserve existing priceRange');
+    const adminBadPrice = await httpRequest(`/api/v1/admin/providers/${providerId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { priceRange: { min: 50000, max: 1000 } },
+    });
+    assert(adminBadPrice.status === 400, `Admin invalid priceRange must return 400, got ${adminBadPrice.status}`);
+
+    // Suspending provider revokes active session (401) and suspended session remains blocked (403) from editing priceRange
+    await httpRequest(`/api/v1/admin/providers/${providerId}/suspend`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { reason: 'Testing suspended price edit lock' },
+    });
+    const revokedSuspPut = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      body: {
+        businessName: 'Suspended Edit Attempt',
+        contactPerson: 'Rakesh Khanna',
+        category: 'Warehouse',
+        businessDescription: 'Suspended provider attempting to modify listing price.',
+        servicesOffered: ['Storage'],
+        city: 'Thane',
+        phone: '9855112233',
+        priceRange: { min: 100, max: 500 },
+      },
+    });
+    assert(revokedSuspPut.status === 401, `Expected 401 on revoked session after suspend, got ${revokedSuspPut.status}`);
+
+    const freshSuspToken = crypto.randomBytes(32).toString('hex');
+    const liveSuspOwner = collections.providerAccounts.get(String(ownerAcc._id));
+    liveSuspOwner.sessionTokenHash = ProviderAccount.hashSessionToken(freshSuspToken);
+    liveSuspOwner.sessionExpiresAt = new Date(Date.now() + 3600_000);
+    const blockedSuspPut = await httpRequest(`/api/v1/provider-portal/listings/${appId}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${freshSuspToken}` },
+      body: {
+        businessName: 'Suspended Edit Attempt',
+        contactPerson: 'Rakesh Khanna',
+        category: 'Warehouse',
+        businessDescription: 'Suspended provider attempting to modify listing price.',
+        servicesOffered: ['Storage'],
+        city: 'Thane',
+        phone: '9855112233',
+        priceRange: { min: 100, max: 500 },
+      },
+    });
+    assert(blockedSuspPut.status === 403, `Expected 403 for suspended provider price update, got ${blockedSuspPut.status}`);
+
+    collections.leads.delete(String(appId));
+    collections.providers.delete(String(providerId));
+  } finally {
+    collections.providerAccounts.delete(String(ownerAcc._id));
+    collections.providerAccounts.delete(String(otherAcc._id));
+  }
+});
+
+await test('H.3 Legacy Lead and Provider records without priceRange remain backward-compatible across portal, admin, and public APIs', async () => {
+  const legacyAcc = await ProviderAccount.create({
+    email: 'legacy.noprice@warerent.in',
+    emailVerified: true,
+    phone: '9855223344',
+    status: 'ACTIVE',
+  });
+  const legacyLead = wrapDoc(Lead, collections.leads, {
+    _id: new mongoose.Types.ObjectId(),
+    referenceId: 'WSH-PTR-LEGACY99',
+    type: 'partner',
+    providerAccountId: legacyAcc._id,
+    businessName: 'Legacy Commercial Depot',
+    contactPerson: 'Mohan Lal',
+    phone: '9855223344',
+    category: 'Shop',
+    categorySlug: 'shop',
+    businessDescription: 'Pre-existing listing created without priceRange schema field.',
+    servicesOffered: ['Retail Space'],
+    city: 'Jaipur',
+    status: 'SUBMITTED',
+  });
+  delete legacyLead.priceRange;
+  collections.leads.set(String(legacyLead._id), legacyLead);
+
+  const appApprove = await httpRequest(`/api/v1/admin/applications/${legacyLead._id}/approve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+    body: {},
+  });
+  assert(
+    appApprove.status === 200 && appApprove.body?.data?.provider?.priceRange === null,
+    'Approving legacy application without priceRange must succeed with priceRange=null'
+  );
+  const provId = appApprove.body.data.provider._id;
+  const provSlug = appApprove.body.data.provider.slug;
+  await httpRequest(`/api/v1/admin/providers/${provId}/publish`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  const pubRes = await httpRequest(`/api/v1/providers/${provSlug}`);
+  assert(
+    pubRes.status === 200 && pubRes.body?.data?.priceRange === null,
+    'Public detail for legacy listing without priceRange must return null cleanly without fabricated 0s'
+  );
+
+  collections.leads.delete(String(legacyLead._id));
+  collections.providers.delete(String(provId));
+  collections.providerAccounts.delete(String(legacyAcc._id));
+});
+
 await new Promise((resolve) => server.close(resolve));
 globalThis.fetch = realFetch;
 OAuth2Client.prototype.getFederatedSignonCertsAsync = originalGetFederatedSignonCertsAsync;

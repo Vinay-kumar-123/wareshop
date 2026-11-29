@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import providerService from '../../services/providerService.js';
 import { getCategoryVisual } from '../../assets/categories/index.js';
+import { formatPriceRange, hasValidPriceRange } from '../../utils/pricing.js';
 
 const visuals = {
   shop: Store,
@@ -187,6 +188,20 @@ export default function ProviderCard({ provider }) {
             )}
           </div>
         )}
+
+        {/* Compact Indicative Price Range */}
+        <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+          <span className="text-slate-500 font-medium shrink-0">Price Range</span>
+          <span
+            className={`truncate ${
+              hasValidPriceRange(provider.priceRange)
+                ? 'font-bold text-[#171717]'
+                : 'font-semibold text-slate-500'
+            }`}
+          >
+            {formatPriceRange(provider.priceRange)}
+          </span>
+        </div>
 
         {contactState.error && (
           <p className="mt-2 text-[11px] text-rose-600 font-medium">{contactState.error}</p>

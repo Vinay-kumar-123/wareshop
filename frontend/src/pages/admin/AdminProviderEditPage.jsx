@@ -3,6 +3,12 @@ import { useParams, Link } from 'react-router-dom';
 import AdminLayout from '../../components/admin/AdminLayout.jsx';
 import api from '../../services/api.js';
 import {
+  formatPriceRange,
+  hasValidPriceRange,
+  toPriceInputString,
+  validatePriceRangeInputs,
+} from '../../utils/pricing.js';
+import {
   Save,
   ArrowLeft,
   CheckCircle2,
@@ -32,6 +38,8 @@ export default function AdminProviderEditPage() {
     pinCode: '',
     serviceAreas: '',
     website: '',
+    priceMin: '',
+    priceMax: '',
     verificationStatus: 'VERIFIED',
     publicationStatus: 'DRAFT',
     consentToDisplayPhone: true,
@@ -75,6 +83,8 @@ export default function AdminProviderEditPage() {
             pinCode: p.pinCode || '',
             serviceAreas: Array.isArray(p.serviceAreas) ? p.serviceAreas.join(', ') : '',
             website: p.website || '',
+            priceMin: hasValidPriceRange(p.priceRange) ? toPriceInputString(p.priceRange.min) : '',
+            priceMax: hasValidPriceRange(p.priceRange) ? toPriceInputString(p.priceRange.max) : '',
             verificationStatus: p.verificationStatus || 'VERIFIED',
             publicationStatus: p.publicationStatus || 'DRAFT',
             consentToDisplayPhone: p.consentToDisplayPhone !== false,
@@ -113,6 +123,15 @@ export default function AdminProviderEditPage() {
     setErrorMsg('');
     setSuccessMsg('');
 
+    const priceCheck = validatePriceRangeInputs(formData.priceMin, formData.priceMax);
+    if (!priceCheck.ok) {
+      setErrorMsg(
+        priceCheck.errors.priceMin || priceCheck.errors.priceMax || 'Please enter a valid price.'
+      );
+      setIsSaving(false);
+      return;
+    }
+
     try {
       // Only send allow-listed fields (never send read-only slug or _id)
       const payload = {
@@ -135,6 +154,7 @@ export default function AdminProviderEditPage() {
           .map((s) => s.trim())
           .filter(Boolean),
         website: formData.website.trim(),
+        priceRange: priceCheck.value,
         verificationStatus: formData.verificationStatus,
         publicationStatus: formData.publicationStatus,
         consentToDisplayPhone: Boolean(formData.consentToDisplayPhone),
@@ -389,6 +409,64 @@ export default function AdminProviderEditPage() {
                   onChange={handleChange}
                   className="w-full text-xs p-3 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#F36B21] focus:bg-white"
                 />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase text-slate-600">
+                    Pricing Details (Optional INR)
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    Preview:{' '}
+                    {(() => {
+                      const p = validatePriceRangeInputs(formData.priceMin, formData.priceMax);
+                      return p.ok && !p.isEmpty ? formatPriceRange(p.value) : 'Contact for pricing';
+                    })()}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="admin-edit-priceMin"
+                      className="block text-xs font-bold uppercase text-slate-600 mb-1"
+                    >
+                      Starting Price (₹)
+                    </label>
+                    <input
+                      id="admin-edit-priceMin"
+                      type="text"
+                      inputMode="decimal"
+                      name="priceMin"
+                      value={formData.priceMin}
+                      onChange={handleChange}
+                      onWheel={(e) => e.currentTarget.blur()}
+                      placeholder="e.g. 5000"
+                      className="w-full text-xs p-3 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#F36B21] focus:bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="admin-edit-priceMax"
+                      className="block text-xs font-bold uppercase text-slate-600 mb-1"
+                    >
+                      Maximum Price (₹)
+                    </label>
+                    <input
+                      id="admin-edit-priceMax"
+                      type="text"
+                      inputMode="decimal"
+                      name="priceMax"
+                      value={formData.priceMax}
+                      onChange={handleChange}
+                      onWheel={(e) => e.currentTarget.blur()}
+                      placeholder="e.g. 25000"
+                      className="w-full text-xs p-3 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#F36B21] focus:bg-white"
+                    />
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Leave both fields empty to clear pricing and show &ldquo;Contact for pricing&rdquo;.
+                </p>
               </div>
             </div>
 

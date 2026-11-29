@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import AdminLayout from '../../components/admin/AdminLayout.jsx';
 import api from '../../services/api.js';
+import { formatPriceRange, hasValidPriceRange } from '../../utils/pricing.js';
 import {
   CheckCircle2,
   XCircle,
@@ -384,6 +385,16 @@ export default function AdminApplicationDetailPage() {
                 <span className="text-xs font-bold text-slate-900">
                   {application.state || '—'}{' '}
                   {application.pinCode ? `(${application.pinCode})` : ''}
+                </span>
+              </div>
+              <div>
+                <span className="text-xs text-slate-400 block mb-1">Price Range</span>
+                <span
+                  className={`text-xs font-bold block ${
+                    hasValidPriceRange(application.priceRange) ? 'text-slate-900' : 'text-slate-500'
+                  }`}
+                >
+                  {formatPriceRange(application.priceRange, 'Contact for pricing')}
                 </span>
               </div>
             </div>

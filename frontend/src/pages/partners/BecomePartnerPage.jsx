@@ -8,6 +8,12 @@ import api from '../../services/api.js';
 import { categories as fallbackCategories } from '../../data/categories.js';
 import { getCategoryVisual, heroCommercialImg } from '../../assets/categories/index.js';
 import {
+  formatPriceRange,
+  hasValidPriceRange,
+  toPriceInputString,
+  validatePriceRangeInputs,
+} from '../../utils/pricing.js';
+import {
   CheckCircle2,
   Clock,
   ArrowRight,
@@ -83,6 +89,8 @@ const EMPTY_FORM = {
   pinCode: '',
   serviceAreas: '',
   website: '',
+  priceMin: '',
+  priceMax: '',
   businessDescription: '',
   consentToContact: true,
   consentToDisplayPhone: true,
@@ -1037,6 +1045,8 @@ export default function BecomePartnerPage() {
         ? item.serviceAreas.join(', ')
         : item.serviceAreas || '',
       website: item.website || '',
+      priceMin: hasValidPriceRange(item.priceRange) ? toPriceInputString(item.priceRange.min) : '',
+      priceMax: hasValidPriceRange(item.priceRange) ? toPriceInputString(item.priceRange.max) : '',
       businessDescription: item.businessDescription || item.description || '',
       consentToContact: true,
       consentToDisplayPhone: item.consentToDisplayPhone !== false,
@@ -1050,6 +1060,17 @@ export default function BecomePartnerPage() {
       ...prev,
       [name]: type === 'checkbox' ? checked : value,
     }));
+    if (name === 'priceMin' || name === 'priceMax') {
+      if (errors.priceMin || errors.priceMax) {
+        setErrors((prev) => {
+          const next = { ...prev };
+          delete next.priceMin;
+          delete next.priceMax;
+          return next;
+        });
+      }
+      return;
+    }
     if (errors[name]) {
       setErrors((prev) => {
         const next = { ...prev };
@@ -1153,6 +1174,11 @@ export default function BecomePartnerPage() {
       errs.consentToContact = 'Please confirm that you are the authorized owner/representative.';
     }
 
+    const priceValidation = validatePriceRangeInputs(formData.priceMin, formData.priceMax);
+    if (!priceValidation.ok) {
+      Object.assign(errs, priceValidation.errors);
+    }
+
     setErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -1184,6 +1210,8 @@ export default function BecomePartnerPage() {
       payload.append('pinCode', formData.pinCode.trim());
       payload.append('serviceAreas', formData.serviceAreas.trim() || formData.city.trim());
       payload.append('website', formData.website.trim());
+      payload.append('priceRange[min]', String(formData.priceMin ?? '').trim());
+      payload.append('priceRange[max]', String(formData.priceMax ?? '').trim());
       payload.append('businessDescription', formData.businessDescription.trim());
       payload.append('consentToContact', formData.consentToContact ? 'true' : 'false');
       payload.append('consentToDisplayPhone', formData.consentToDisplayPhone ? 'true' : 'false');
@@ -1200,8 +1228,7 @@ export default function BecomePartnerPage() {
       }
 
       if (response?.success) {
-        await loadDashboardData();
-        setSubmissionSuccess({
+        const submittedSummary = {
           isEdit: Boolean(editingListingId),
           referenceId: response.data?.referenceId || 'WSH-SUBMITTED',
           businessName: formData.businessName.trim(),
@@ -1209,8 +1236,19 @@ export default function BecomePartnerPage() {
           message:
             response.message ||
             'Your listing has been submitted and is now pending administrator review.',
-        });
+        };
+        await loadDashboardData();
+        setSubmissionSuccess(submittedSummary);
         setEditingListingId(null);
+        setShopImageFile(null);
+        setShopImagePreview(null);
+        setErrors({});
+        setFormData({
+          ...EMPTY_FORM,
+          contactPerson: account?.name || '',
+          phone: account?.phone || '',
+          email: account?.email || '',
+        });
       } else {
         setSubmitError(response?.message || 'Unable to save listing. Please try again.');
       }
@@ -2087,6 +2125,9 @@ export default function BecomePartnerPage() {
                                   <p className="text-xs text-slate-500 mt-0.5">
                                     {item.category} • {item.city}
                                   </p>
+                                  <p className="text-xs font-semibold text-[#171717] mt-1">
+                                    {formatPriceRange(item.priceRange)}
+                                  </p>
                                 </div>
                                 <span
                                   className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${badge.classes}`}
@@ -2208,6 +2249,9 @@ export default function BecomePartnerPage() {
                                             {item.referenceId}
                                           </span>
                                         )}
+                                        <span className="text-[11px] font-semibold text-[#171717] bg-[#F7F8FA] border border-slate-200 px-1.5 py-0.5 rounded">
+                                          {formatPriceRange(item.priceRange)}
+                                        </span>
                                       </div>
                                     </div>
                                   </div>
@@ -2311,6 +2355,9 @@ export default function BecomePartnerPage() {
                                 </h3>
                                 <p className="text-xs text-slate-500 truncate mt-0.5">
                                   {[item.city, item.state].filter(Boolean).join(', ')}
+                                </p>
+                                <p className="text-xs font-semibold text-[#171717] mt-1">
+                                  {formatPriceRange(item.priceRange)}
                                 </p>
                               </div>
                             </div>
@@ -2567,11 +2614,125 @@ export default function BecomePartnerPage() {
                         </div>
                       </div>
 
-                      {/* Section 2: Owner & Direct Contact Details */}
+                      {/* Section 2: Pricing Details (Optional INR) */}
+                      <div className="p-5 rounded-xl bg-[#F7F8FA] border border-slate-200 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80">
+                          <div className="flex items-center gap-2.5">
+                            <span className="w-6 h-6 rounded-md bg-[#F36B21] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                              2
+                            </span>
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <h3 className="text-sm font-bold text-[#171717]">
+                                  Pricing Details
+                                </h3>
+                                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                                  Optional
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 mt-0.5">
+                                Help customers understand your pricing before contacting you.
+                              </p>
+                            </div>
+                          </div>
+                          {(() => {
+                            const preview = validatePriceRangeInputs(
+                              formData.priceMin,
+                              formData.priceMax
+                            );
+                            if (!preview.ok || preview.isEmpty) return null;
+                            return (
+                              <span className="text-xs font-bold text-[#171717] bg-white border border-slate-200 px-2.5 py-1 rounded-md">
+                                Preview: {formatPriceRange(preview.value)}
+                              </span>
+                            );
+                          })()}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div className="min-w-0">
+                            <label
+                              htmlFor="listing-priceMin"
+                              className="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5"
+                            >
+                              Starting Price (₹)
+                            </label>
+                            <div className="relative flex items-center">
+                              <span
+                                aria-hidden="true"
+                                className="absolute left-3.5 text-sm font-bold text-slate-500 select-none"
+                              >
+                                ₹
+                              </span>
+                              <input
+                                id="listing-priceMin"
+                                name="priceMin"
+                                type="text"
+                                inputMode="decimal"
+                                value={formData.priceMin}
+                                onChange={handleFormChange}
+                                onWheel={(e) => e.currentTarget.blur()}
+                                placeholder="e.g. 5000"
+                                aria-invalid={Boolean(errors.priceMin)}
+                                className={`w-full pl-8 pr-3.5 py-2.5 text-sm bg-white border rounded-lg text-[#171717] focus:outline-none focus:border-[#F36B21] focus:ring-2 focus:ring-[#F36B21]/15 ${
+                                  errors.priceMin ? 'border-red-400' : 'border-slate-300'
+                                }`}
+                              />
+                            </div>
+                            {errors.priceMin && (
+                              <p role="alert" className="mt-1 text-xs font-medium text-red-600">
+                                {errors.priceMin}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="min-w-0">
+                            <label
+                              htmlFor="listing-priceMax"
+                              className="block text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5"
+                            >
+                              Maximum Price (₹)
+                            </label>
+                            <div className="relative flex items-center">
+                              <span
+                                aria-hidden="true"
+                                className="absolute left-3.5 text-sm font-bold text-slate-500 select-none"
+                              >
+                                ₹
+                              </span>
+                              <input
+                                id="listing-priceMax"
+                                name="priceMax"
+                                type="text"
+                                inputMode="decimal"
+                                value={formData.priceMax}
+                                onChange={handleFormChange}
+                                onWheel={(e) => e.currentTarget.blur()}
+                                placeholder="e.g. 25000"
+                                aria-invalid={Boolean(errors.priceMax)}
+                                className={`w-full pl-8 pr-3.5 py-2.5 text-sm bg-white border rounded-lg text-[#171717] focus:outline-none focus:border-[#F36B21] focus:ring-2 focus:ring-[#F36B21]/15 ${
+                                  errors.priceMax ? 'border-red-400' : 'border-slate-300'
+                                }`}
+                              />
+                            </div>
+                            {errors.priceMax && (
+                              <p role="alert" className="mt-1 text-xs font-medium text-red-600">
+                                {errors.priceMax}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500">
+                          Enter the approximate price range for your services or offerings.
+                        </p>
+                      </div>
+
+                      {/* Section 3: Owner & Direct Contact Details */}
                       <div className="p-5 rounded-xl bg-[#F7F8FA] border border-slate-200 space-y-5">
                         <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200/80">
                           <span className="w-6 h-6 rounded-md bg-[#F36B21] text-white text-xs font-bold flex items-center justify-center">
-                            2
+                            3
                           </span>
                           <div>
                             <h3 className="text-sm font-bold text-[#171717]">
@@ -2687,11 +2848,11 @@ export default function BecomePartnerPage() {
                         </div>
                       </div>
 
-                      {/* Section 3: Location & Service Coverage */}
+                      {/* Section 4: Location & Service Coverage */}
                       <div className="p-5 rounded-xl bg-[#F7F8FA] border border-slate-200 space-y-5">
                         <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200/80">
                           <span className="w-6 h-6 rounded-md bg-[#F36B21] text-white text-xs font-bold flex items-center justify-center">
-                            3
+                            4
                           </span>
                           <div>
                             <h3 className="text-sm font-bold text-[#171717]">
@@ -2838,11 +2999,11 @@ export default function BecomePartnerPage() {
                         </div>
                       </div>
 
-                      {/* Section 4: Property Media & Verification Consents */}
+                      {/* Section 5: Property Media & Verification Consents */}
                       <div className="p-5 rounded-xl bg-[#F7F8FA] border border-slate-200 space-y-5">
                         <div className="flex items-center gap-2.5 pb-3 border-b border-slate-200/80">
                           <span className="w-6 h-6 rounded-md bg-[#F36B21] text-white text-xs font-bold flex items-center justify-center">
-                            4
+                            5
                           </span>
                           <div>
                             <h3 className="text-sm font-bold text-[#171717]">

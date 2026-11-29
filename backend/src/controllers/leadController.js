@@ -6,6 +6,7 @@ import {
   mapProviderAccountSaveError,
 } from '../services/providerPhoneService.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
+import { serializePriceRange } from '../utils/pricing.js';
 import logger from '../utils/logger.js';
 import Lead from '../models/Lead.js';
 import CustomCategoryRequest from '../models/CustomCategoryRequest.js';
@@ -147,6 +148,7 @@ export const leadController = {
         category: categoryResolution.categoryName,
         categorySlug: categoryResolution.categorySlug,
         customCategoryName: categoryResolution.isOther ? dto.customCategoryName : '',
+        priceRange: dto.priceRange ?? null,
         shopImage: uploadedImage || {},
       };
 
@@ -227,6 +229,7 @@ export const leadController = {
           businessName: lead.businessName,
           category: lead.category,
           city: lead.city,
+          priceRange: serializePriceRange(lead.priceRange),
           createdAt: lead.createdAt || new Date(),
           shopImage: lead.shopImage?.url ? { url: lead.shopImage.url } : null,
         },

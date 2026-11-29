@@ -89,6 +89,7 @@ export const leadService = {
       state: data.state || '',
       pinCode: data.pinCode || '',
       website: data.website || '',
+      priceRange: data.priceRange ?? null,
       providerAccountId: data.providerAccountId,
       shopImage: data.shopImage || {},
       consentToContact: true,

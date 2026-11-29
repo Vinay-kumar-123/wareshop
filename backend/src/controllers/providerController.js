@@ -4,6 +4,7 @@ import Category from '../models/Category.js';
 import { ensureDefaultCategories } from '../services/listingLifecycleService.js';
 import { escapeRegex } from '../middleware/security.js';
 import { successResponse, errorResponse } from '../utils/apiResponse.js';
+import { serializePriceRange } from '../utils/pricing.js';
 import logger from '../utils/logger.js';
 
 /**
@@ -26,6 +27,7 @@ function toPublicListingDto(doc) {
     pinCode: doc.pinCode || '',
     serviceAreas: Array.isArray(doc.serviceAreas) ? doc.serviceAreas : [],
     website: doc.website || '',
+    priceRange: serializePriceRange(doc.priceRange),
     shopImage: doc.shopImage?.url ? { url: doc.shopImage.url } : null,
     gallery: Array.isArray(doc.gallery)
       ? doc.gallery
